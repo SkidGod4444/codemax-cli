@@ -94,6 +94,7 @@ cd codemax-cli && bun install && bun link
 | `/switch` or **Ctrl+^** | Move to another agent, conversation included |
 | `/ask codex <msg>` | One question to another agent |
 | `@file` | Attach a file to your message |
+| **Ctrl+V** or `/paste` | Paste text or attach a clipboard image. Large text pastes appear as numbered placeholders and expand when sent. Use `/paste` if your terminal handles Ctrl+V itself. |
 | `/task` | The shared task: plan, who did what, where it stopped, files changed |
 | `/team <goal>` (or just ask: "split this between Claude and Codex") | Your agent splits the task into parts that touch different files; 2 to 4 agents, on models you pick, build the parts at the same time, each in its own copy of the project; codemax merges them into your folder and your agent checks the result |
 | `/debate <goal>` | 2-3 agents, on models you pick, each propose a plan, argue it out, and a judge merges the best; then build it with your agent |

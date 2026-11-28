@@ -2,7 +2,7 @@ import { BoxRenderable, TextRenderable, TextareaRenderable, createCliRenderer, t
 import type { Config } from "../config.ts";
 import { CONFIG_PATH, hotkeyLabel, saveConfigKey } from "../config.ts";
 import { homedir, tmpdir } from "node:os";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AgentId, QuotaStatus, SessionRef } from "../adapters/types.ts";
 import { listAdapters, getAdapter } from "../adapters/index.ts";
 import { Ledger } from "../core/ledger.ts";
@@ -13,6 +13,7 @@ import { findHotkey, parseHotkeys, type HotkeySpec } from "../core/hotkey.ts";
 import { createEngine, EDITS_WITHOUT_ASKING, hasEngine, NO_PERMISSION_PROMPTS, engineFactories, grokPermissionNote } from "../engines/index.ts";
 import type { Engine, EngineEvent, PermissionRequest, PromptImage, QuestionRequest, RewindPoint, StopReason } from "../engines/types.ts";
 import { droppedContents, droppedFiles, imageType, splitDropped } from "./drop.ts";
+import { clipboardDataImage, clipboardImageExtension, clipboardImageTooLarge, readClipboard } from "./clipboard.ts";
 import { CODEMAX_HOME, HOME, ensureDir, insideDir, secretPlace } from "../core/paths.ts";
 import { threadMarkdown } from "../core/export.ts";
 import { basename, join, relative, resolve } from "node:path";
@@ -621,21 +622,89 @@ export class ChatApp {
   private dropped: { n: number; path: string; name: string; mimeType?: string }[] = [];
   private dropSeq = 0;
 
-  /**
-   * Drag and drop: the terminal pastes a dropped file as its path. A paste that is only
-   * paths to existing files becomes attachments: `[Image #1]` for an image (sent to the
-   * agent as an image), `@path` for a file in the project, `[File #2: name]` for one outside.
-   */
+  private pasteSeq = 0;
+  private readonly pastedText = new Map<number, string>();
+  private clipboardDir?: string;
+  private pasteEventVersion = 0;
+  private readingClipboard?: Promise<void>;
+  readClipboard = readClipboard;
+
+  private expandPastedText(text: string): string {
+    return text.replace(/\[Pasted text #(\d+) \([\d]+ (?:lines|chars)\)\]/g, (mark, n) => this.pastedText.get(Number(n)) ?? mark);
+  }
+
+  /** Convert file and long-text pastes before they reach the textarea. */
+  private pasteText(text: string, fromClipboard: boolean): boolean {
+    const files = droppedFiles(text);
+    if (files) this.input.insertText(`${files.map((path) => this.dropFile(path)).join(" ")} `);
+    else {
+      const lines = text.split(/\r\n|[\r\n]/).length;
+      if (lines < 6 && text.length < 1000) {
+        if (!fromClipboard) return false;
+        this.input.insertText(text.replace(/\r\n?/g, "\n"));
+      } else {
+        const n = ++this.pasteSeq;
+        this.pastedText.set(n, text);
+        const size = lines > 1 ? `${lines} lines` : `${text.length} chars`;
+        this.input.insertText(`[Pasted text #${n} (${size})]`);
+      }
+    }
+    this.input.focus();
+    return true;
+  }
+
+  private pasteImage(image: Uint8Array) {
+    const extension = clipboardImageExtension(image);
+    if (!extension) return;
+    if (clipboardImageTooLarge(image)) {
+      this.setFlash("clipboard image is larger than 5 MB");
+      return;
+    }
+    this.clipboardDir ??= mkdtempSync(join(tmpdir(), "codemax-clipboard-"));
+    const path = join(this.clipboardDir, `clipboard-${this.dropSeq + 1}.${extension}`);
+    writeFileSync(path, image, { mode: 0o600 });
+    this.input.insertText(`${this.dropFile(path)} `);
+    this.input.focus();
+  }
+
   private onPaste = (e: PasteEvent) =>
     this.safely("paste", () => {
       if (this.permission || this.onboarding || this.closed) return;
-      const files = droppedFiles(new TextDecoder().decode(e.bytes));
-      if (!files) return;
-      e.preventDefault();
-      const marks = files.map((path) => this.dropFile(path));
-      this.input.insertText(`${marks.join(" ")} `);
-      this.input.focus();
+      if (!e.bytes.length) {
+        e.preventDefault();
+        this.safelyAsync("clipboard paste", this.pasteClipboard());
+        return;
+      }
+      this.pasteEventVersion++;
+      const image = clipboardDataImage(e.bytes, () => new TextDecoder().decode(e.bytes));
+      if (image) {
+        e.preventDefault();
+        this.pasteImage(image);
+      } else if (this.pasteText(new TextDecoder().decode(e.bytes), false)) e.preventDefault();
     });
+
+  private pasteClipboard(): Promise<void> {
+    if (this.readingClipboard) return this.readingClipboard;
+    const version = this.pasteEventVersion;
+    this.readingClipboard = this.readClipboard().then((content) => {
+      if (this.closed || this.permission || version !== this.pasteEventVersion) return;
+      if (!content) this.setFlash("clipboard has no readable text or image");
+      else if ("image" in content) this.pasteImage(content.image);
+      else this.pasteText(content.text, true);
+    }).finally(() => { this.readingClipboard = undefined; });
+    return this.readingClipboard;
+  }
+
+  private deletePastePlaceholder(): boolean {
+    if (!this.pastedText.size || this.input.hasSelection()) return false;
+    const cursor = this.input.cursorOffset;
+    if (!cursor) return false;
+    const before = this.input.getTextRange(Math.max(0, cursor - 64), cursor);
+    const match = /\[Pasted text #(\d+) \(\d+ (?:lines|chars)\)\]$/.exec(before);
+    if (!match || !this.pastedText.has(Number(match[1]))) return false;
+    this.input.setSelection(cursor - match[0].length, cursor);
+    return this.input.deleteSelection();
+  }
 
   private dropFile(path: string): string {
     const mimeType = imageType(path);
@@ -693,6 +762,15 @@ export class ChatApp {
         return;
       }
       this.onboarding.handleKey(key);
+      return;
+    }
+    if (!this.permission && key.name === "v" && key.ctrl && !key.shift && !key.meta) {
+      key.stopPropagation();
+      this.safelyAsync("clipboard paste", this.pasteClipboard());
+      return;
+    }
+    if (!this.permission && key.name === "backspace" && !key.ctrl && !key.meta && this.deletePastePlaceholder()) {
+      key.stopPropagation();
       return;
     }
     if (this.permission instanceof PermissionDialog) {
@@ -967,6 +1045,8 @@ export class ChatApp {
   // ---------- submit / commands ----------
 
   private async submit() {
+    if (this.readingClipboard) await this.readingClipboard;
+    if (this.closed) return;
     const text = this.input.plainText.trim();
     if (!text && this.queueEdit) {
       const { original } = this.queueEdit;
@@ -1280,12 +1360,13 @@ export class ChatApp {
     try {
       await engine.start({ cwd: this.cwd, questions: this.config.questions !== "off", instructions: this.narration(agent), mcpServers: this.sharedMcp(agent) });
       const brief = this.ledger.turns().length ? await buildBrief({ ledger: this.ledger, cwd: this.cwd, to: agent, from: this.active?.agent, config: this.config, purpose: "context" }) : "";
-      const body = this.withAttachments(text);
+      const drop = this.takeDropped(text);
+      const body = this.expandPastedText(this.withAttachments(drop.text));
       await this.checkpoint(side, text);
-      this.ledger.addTurns([{ ts: Date.now(), agent, sessionId: engine.session?.id ?? "?", role: "user", text }]);
+      this.ledger.addTurns([{ ts: Date.now(), agent, sessionId: engine.session?.id ?? "?", role: "user", text: body }]);
       // One-off answers are not task work: they stay out of the journal (a "done" turn here
       // would split the current task in two).
-      await this.runTurn(side, brief ? `${brief}\n\n## This message (answer it; the user stays with ${this.active?.name ?? "another agent"})\n${body}` : body, { journal: false });
+      await this.runTurn(side, brief ? `${brief}\n\n## This message (answer it; the user stays with ${this.active?.name ?? "another agent"})\n${body}` : body, { journal: false, images: drop.images });
     } catch (e: any) {
       this.transcript.error(`${adapter.name}: ${e?.message ?? e}`);
     } finally {
@@ -1302,7 +1383,7 @@ export class ChatApp {
   /** Ctrl+G / /editor: edit the prompt's text in your editor; what you save comes back into the prompt. */
   private async composeInEditor() {
     const file = join(tmpdir(), `codemax-message-${process.pid}-${Date.now()}.md`);
-    writeFileSync(file, this.input.plainText, { mode: 0o600 });
+    writeFileSync(file, this.expandPastedText(this.input.plainText), { mode: 0o600 });
     const editor = this.editorCommand();
     let code = 1;
     await this.withTerminal(async () => {
@@ -1356,6 +1437,7 @@ export class ChatApp {
    * same agent twice on different models is fine), then start.
    */
   private openDebate(goal: string) {
+    goal = this.expandPastedText(goal);
     goal = goal.trim();
     if (!goal) return this.transcript.note("usage: /debate <goal> · 2-3 agents each propose a plan, argue it out, and a judge merges the best", C.warn);
     if (this.debate) return this.transcript.note("a debate is already running · Esc stops it", C.warn);
@@ -1537,6 +1619,7 @@ export class ChatApp {
 
   /** /team <goal>: choose 2 to TEAM_MAX workers, each an agent and the model it builds on, then start. */
   private openTeam(goal: string, asked?: { named: string[]; send: () => void }) {
+    goal = this.expandPastedText(goal);
     goal = goal.trim();
     if (!goal) return this.transcript.note("usage: /team <goal> · a lead splits the task, 2 or more agents build the parts at the same time, the lead checks the result", C.warn);
     if (this.team || this.debate) return this.transcript.note(`a ${this.team ? "team" : "debate"} is already running · Esc stops it`, C.warn);
@@ -2223,7 +2306,7 @@ export class ChatApp {
     this.sending = true;
     const drop = this.takeDropped(text);
     if (drop.images.length) this.transcript.note(`attached ${drop.images.length} image${drop.images.length === 1 ? "" : "s"}: ${drop.images.map((i) => basename(i.path)).join(", ")}`, C.dimmer);
-    text = this.withAttachments(drop.text);
+    text = this.expandPastedText(this.withAttachments(drop.text));
     let cp: Checkpoint | null;
     try {
       cp = await this.checkpoint(active, text, typed);
@@ -2335,7 +2418,7 @@ export class ChatApp {
   private pushHistory(text: string) {
     if (this.history.at(-1) !== text) {
       this.history.push(text);
-      appendHistory(this.cwd, text);
+      appendHistory(this.cwd, this.expandPastedText(text));
     }
     if (this.history.length > 200) this.history.shift();
     this.historyIdx = -1;
@@ -2369,6 +2452,7 @@ export class ChatApp {
       { name: "/update", description: "Update codemax to the latest version", run: () => void this.runUpdate() },
       { name: "/config", description: "Settings: theme, keep awake, side agent and model, handoffs, checkpoints…", run: () => this.openConfig() },
       { name: "/editor", description: "Write your message in your editor ($EDITOR) · also Ctrl+G", run: () => void this.composeInEditor() },
+      { name: "/paste", description: "Paste text or an image from the clipboard", run: () => this.pasteClipboard() },
       { name: "/copy", description: "Copy the last reply to the clipboard · /copy 2 for the one before", run: (a) => void this.copyLastReply(a) },
       { name: "/export", description: "Save this conversation as Markdown · /export <path> to choose where", run: (a) => this.exportThread(a) },
       { name: "/setup", description: "Go through every setting one by one, as on first run", run: () => void this.runOnboarding() },
@@ -2525,6 +2609,7 @@ export class ChatApp {
 
   /** `!cmd`: run locally, show output, and attach it to the next prompt as context. */
   private async shell(cmd: string) {
+    cmd = this.expandPastedText(cmd);
     if (!cmd) return;
     if (this.shellRun) return this.transcript.note("a ! command is still running · Esc stops it", C.warn);
     this.transcript.user(`! ${cmd}`);
@@ -5011,6 +5096,7 @@ export class ChatApp {
       await Promise.all(jobs);
     })();
     const done = await Promise.race([work.then(() => true), Bun.sleep(QUIT_MAX_MS).then(() => false)]);
+    if (this.clipboardDir) this.safely("clipboard cleanup", () => rmSync(this.clipboardDir!, { recursive: true, force: true }));
     debugEvent("quit-closed", { ms: Date.now() - t0, allClosed: done });
     this.resolveDone();
   }
