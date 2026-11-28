@@ -1021,6 +1021,59 @@ test("drag and drop into the prompt: an image goes to the agent as an image, a f
   } finally { await h.cleanup(); }
 }, 30000);
 
+test("Ctrl+V attaches clipboard pixels and large pastes stay numbered until sent", async () => {
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "base64");
+  const got: any[][] = [];
+  const a2c = new TransformStream<Uint8Array, Uint8Array>();
+  const c2a = new TransformStream<Uint8Array, Uint8Array>();
+  new AgentSideConnection((conn): Agent => ({
+    async initialize() { return { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } }, authMethods: [] }; },
+    async newSession() { return { sessionId: "clipboard" }; },
+    async authenticate() { return {}; },
+    async prompt({ sessionId, prompt }) {
+      got.push(prompt);
+      await conn.sessionUpdate({ sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "received both" } } });
+      return { stopReason: "end_turn" };
+    },
+    async cancel() {},
+  }), ndJsonStream(a2c.writable, c2a.readable));
+  const h = await harness(async () => {}, { prep: (app) => {
+    app.readClipboard = async () => ({ image: png });
+    app.engineFactory = (agent: any) => new AcpEngine({ agent, name: agent, cmd: [], stream: ndJsonStream(c2a.writable, a2c.readable) });
+  } });
+  const lines = Array.from({ length: 8 }, (_, i) => `long log line ${i + 1}`).join("\n");
+  const single = "single-line-content-".repeat(75);
+  let clipboardDir: string | undefined;
+  try {
+    await h.setup.mockInput.typeText("compare ");
+    h.setup.mockInput.pressKey("v", { ctrl: true });
+    await h.frame((f) => f.includes("[Image #1]"));
+    clipboardDir = (h.app as any).clipboardDir;
+    expect(readFileSync(join(clipboardDir!, "clipboard-1.png"))).toEqual(png);
+    await h.setup.mockInput.pasteBracketedText(lines);
+    await h.setup.mockInput.typeText(" with ");
+    await h.setup.mockInput.pasteBracketedText(single);
+    const preview = `compare [Image #1] [Pasted text #1 (8 lines)] with [Pasted text #2 (${single.length} chars)]`;
+    expect((h.app as any).input.plainText).toBe(preview);
+    h.setup.mockInput.pressEnter();
+    const frame = await h.frame((f) => f.includes("received both"));
+    expect(frame).toContain("[Pasted text #1 (8 lines)]");
+    expect(frame).not.toContain("long log line");
+    expect(got[0]![0].text).toContain(`compare [Image #1] ${lines} with ${single}`);
+    expect(got[0]![1]).toMatchObject({ type: "image", mimeType: "image/png", data: png.toString("base64") });
+    (h.app as any).readClipboard = async () => ({ text: "small clipboard text" });
+    await h.send("/paste");
+    await h.frame(() => (h.app as any).input.plainText === "small clipboard text");
+    await h.setup.mockInput.pasteBracketedText(lines);
+    await h.frame(() => (h.app as any).input.plainText.endsWith("[Pasted text #3 (8 lines)]"));
+    h.setup.mockInput.pressBackspace();
+    await h.frame(() => (h.app as any).input.plainText === "small clipboard text");
+  } finally {
+    await h.cleanup();
+  }
+  expect(clipboardDir && existsSync(clipboardDir)).toBe(false);
+}, 15000);
+
 test("automatic handoff never hands the task to an agent that edits without asking (Cursor) without your Enter", async () => {
   const h = await harness(async (text, ctx) => {
     if (ctx.agent === "claude" && text.startsWith("work")) throw new Error("You've hit your usage limit · resets 3pm");
