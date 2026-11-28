@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { debugEvent, errorFields } from "../core/debuglog.ts";
 import { CODEMAX_HOME } from "../core/paths.ts";
+import type { SharedMcpServer } from "../core/share.ts";
 import { IS_WINDOWS, platformCmd, which } from "../core/spawn.ts";
 
 /**
@@ -163,6 +164,7 @@ export function geminiHome(): string {
 
 const OVERLAY = () => join(CODEMAX_HOME, "agents", "antigravity-home");
 const SKIP_FILE = () => join(CODEMAX_HOME, "antigravity-mcp-skip.json");
+const SHARED_SKIP_FILE = () => join(CODEMAX_HOME, "antigravity-shared-mcp-skip.json");
 
 function readJson(file: string): any {
   try {
@@ -178,18 +180,49 @@ function ownServers(base: string): Record<string, any> {
   return all && typeof all === "object" && !Array.isArray(all) ? all : {};
 }
 
+/** Names loaded from Antigravity's own config take precedence over shared servers. */
+export function antigravityMcpNames(base = geminiHome()): string[] {
+  return Object.keys(ownServers(base));
+}
+
 /** A server's setup as one string: a skip holds only while the setup is the one that failed. */
 const fingerprint = (entry: unknown) => Bun.hash(JSON.stringify(entry ?? null)).toString(36);
 
 /** Servers codemax leaves out because they did not start: name → the setup that failed. */
-function skips(): Record<string, string> {
-  const s = readJson(SKIP_FILE());
+function skips(file = SKIP_FILE()): Record<string, string> {
+  const s = readJson(file);
   return s && typeof s === "object" && !Array.isArray(s) ? s : {};
 }
 
-function saveSkips(s: Record<string, string>) {
+function saveSkips(s: Record<string, string>, file = SKIP_FILE()) {
   mkdirSync(CODEMAX_HOME, { recursive: true });
-  writeFileSync(SKIP_FILE(), JSON.stringify(s, null, 2), { mode: 0o600 });
+  const temp = `${file}.${crypto.randomUUID()}.new`;
+  try {
+    writeFileSync(temp, JSON.stringify(s, null, 2), { mode: 0o600 });
+    renameSync(temp, file);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+const sharedFingerprint = (server: SharedMcpServer) => fingerprint([server.source, server.transport]);
+
+export function disabledAntigravitySharedMcp(servers: SharedMcpServer[]): string[] {
+  const saved = skips(SHARED_SKIP_FILE());
+  return servers.filter((s) => saved[s.name] === sharedFingerprint(s)).map((s) => s.name);
+}
+
+export function rememberAntigravitySharedFailure(server: SharedMcpServer) {
+  const file = SHARED_SKIP_FILE();
+  saveSkips({ ...skips(file), [server.name]: sharedFingerprint(server) }, file);
+}
+
+export function retryAntigravitySharedMcp(name: string) {
+  const file = SHARED_SKIP_FILE();
+  const saved = skips(file);
+  if (!Object.hasOwn(saved, name)) return;
+  delete saved[name];
+  saveSkips(saved, file);
 }
 
 export interface LeftOut {
@@ -238,9 +271,7 @@ export function unskipAntigravityMcp(name: string): boolean {
 export function antigravityHome(base = geminiHome(), link: Linker = symlinkSync): { home: string; left: LeftOut[] } | null {
   const left = antigravityLeftOut(base);
   const home = OVERLAY();
-  // Only for a server that did not start. One merely turned off with `agy mcp disable` is left
-  // out too once the linked home is in use, but does not bring it on by itself.
-  if (!left.some((l) => l.why === "failed") || base === home) return null;
+  if (!left.length || base === home) return null;
   try {
     const t0 = Date.now();
     // The login and conversations live here; were it missing, the server would create it inside

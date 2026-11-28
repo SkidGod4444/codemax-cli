@@ -94,11 +94,15 @@ export interface SubagentEvent {
   id: string;
   /** Agent type or name ("Explore", "general-purpose"). */
   name?: string;
+  model?: string;
   /** What it was asked to do (short description). */
   task?: string;
   /** Its latest step ("Grep(requireAuth)"). */
   activity?: string;
-  status?: "running" | "done" | "failed";
+  /** Assistant text from an inspectable provider-native worker. */
+  outputText?: string;
+  messageId?: string;
+  status?: "running" | "done" | "failed" | "stopped";
 }
 
 export interface QuestionField {

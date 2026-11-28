@@ -1078,16 +1078,16 @@ test("36. subagents the main agent spawns are listed under the prompt with their
     void h.app.start("claude", true);
     await h.frame((f) => f.includes("new session"));
     await h.send("audit auth");
-    const f = await h.frame((f) => f.includes("⏺ 2 agents running") && f.includes("Grep(requireAuth)") && f.includes("Edit(test/auth.test.ts)"));
-    expect(f).toMatch(/⎿ Explore · find where auth is checked · Grep\(requireAuth\) · \d+s/);
-    expect(f).toMatch(/⎿ general-purpose · update the tests · Edit\(test\/auth\.test\.ts\)/);
+    const f = await h.frame((f) => f.includes("Agents · 2 running") && f.includes("Grep(requireAuth)") && f.includes("Edit(test/auth.test.ts)"));
+    expect(f).toMatch(/⏺ Explore · Elapsed \d+s · Purpose: find where auth is checked · Grep\(requireAuth\)/);
+    expect(f).toMatch(/⏺ general-purpose · Elapsed \d+s · Purpose: update the tests · Edit\(test\/auth\.test\.ts\)/);
     // The list sits in the footer area, right above the mode line.
     const rows = f.split("\n");
-    expect(rows.findIndex((r) => r.includes("⏺ 2 agents running"))).toBeGreaterThan(rows.findIndex((r) => r.startsWith("❯ ")));
+    expect(rows.findIndex((r) => r.includes("Agents · 2 running"))).toBeGreaterThan(rows.findIndex((r) => r.startsWith("❯ ")));
     release();
     // The turn ends: every agent is over, shown with ✓ for a moment, then the list goes.
     await h.frame((f) => f.includes("Both agents reported back.") && f.includes("✓ Explore"));
-    await h.frame((f) => !f.includes("✓ Explore") && !f.includes("agents running"), 8000);
+    await h.frame((f) => !f.includes("✓ Explore") && !f.includes("Agents ·"), 8000);
   } finally { await h.cleanup(); }
 }, 30000);
 

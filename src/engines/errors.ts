@@ -49,8 +49,9 @@ export function isLimitNotice(reply: string): boolean {
  * until its own setup is fixed, so it is no answer and the task should go elsewhere.
  */
 export function agentSetupFailure(reply: string): { mcpServer: string; reason: string } | null {
-  const m = reply.trim().match(/^The MCP server '([^']+)' failed to initialize:\s*([\s\S]{0,600}?)(?:\.?\s*Fix the MCP server|$)/);
-  return m ? { mcpServer: m[1]!, reason: m[2]!.trim() } : null;
+  const refusal = /^The MCP server (['"])([^'"\r\n]+)\1 failed to initialize:\s*([\s\S]{0,600})/i;
+  const m = refusal.exec(reply.trim()) ?? refusal.exec(cleanError(reply));
+  return m ? { mcpServer: m[2]!, reason: m[3]!.split(/\.?\s*Fix the MCP server/i)[0]!.trim() } : null;
 }
 
 /** "resets 3pm", "resets 6:30 pm", "resets at 15:00" → next such time, as epoch ms. */

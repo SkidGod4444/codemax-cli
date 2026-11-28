@@ -47,11 +47,12 @@ export class Transcript {
   readonly box: ScrollBoxRenderable;
   private n = 0;
   private expanded = false;
+  private followOutput = true;
   private collapsibles: Collapsible[] = [];
 
-  constructor(private renderer: CliRenderer) {
+  constructor(private renderer: CliRenderer, id = "transcript", private groupTools = true) {
     this.box = new ScrollBoxRenderable(renderer, {
-      id: "transcript",
+      id,
       width: "100%",
       flexGrow: 1,
       flexShrink: 1,
@@ -66,6 +67,16 @@ export class Transcript {
 
   get isExpanded() {
     return this.expanded;
+  }
+
+  page(direction: -1 | 1) {
+    this.followOutput = false;
+    this.box.scrollBy({ x: 0, y: direction }, "viewport");
+  }
+
+  followLatest() {
+    this.followOutput = true;
+    this.scrollToEnd();
   }
 
   /** Ctrl+O: show every tool result and thinking block in full, or cut them back down. */
@@ -304,7 +315,7 @@ export class Transcript {
         para = null;
         thinking = null;
         if (self.gone) return;
-        const cls = toolClass(title, kind);
+        const cls = self.groupTools ? toolClass(title, kind) : null;
         if (cls) return addToGroup(id, title, status, cls);
         // A tool announced by its bare name ("bash", then its command) may still join the run.
         if (!/^\s*[A-Za-z_-]+\s*$/.test(title)) group = null;
@@ -329,7 +340,7 @@ export class Transcript {
         const e = tools.get(id);
         if (!e) return;
         // "bash" became a read-only command and nothing came after it: it joins the run of reads.
-        const cls = title ? toolClass(title, e.kind) : null;
+        const cls = title && self.groupTools ? toolClass(title, e.kind) : null;
         if (cls && e.lastN === self.n && !e.result) {
           (e.title as any).parent?.destroyRecursively?.();
           tools.delete(id);
@@ -420,6 +431,7 @@ export class Transcript {
   }
 
   scrollToEnd() {
+    if (!this.followOutput) return;
     queueMicrotask(() => {
       try {
         this.box.scrollTo({ x: 0, y: this.box.scrollHeight });

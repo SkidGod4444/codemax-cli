@@ -1,6 +1,6 @@
 import { debugEvent, debugOnce } from "../core/debuglog.ts";
 import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { insideDir, secretPlace } from "../core/paths.ts";
 import { ClientSideConnection, ndJsonStream, RequestError, type Client, type Stream } from "@agentclientprotocol/sdk";
 import type { AgentId } from "../adapters/types.ts";
@@ -129,12 +129,14 @@ export class AcpEngine implements Engine {
       },
       // Inside the project these work as the agent's own tools do; outside it you are asked first.
       readTextFile: async (p) => {
-        await this.allowOutside("read", p.path);
-        return { content: await Bun.file(p.path).text() };
+        const path = resolve(o.cwd, p.path);
+        await this.allowOutside("read", path);
+        return { content: await Bun.file(path).text() };
       },
       writeTextFile: async (p) => {
-        await this.allowOutside("write", p.path, p.content);
-        await Bun.write(p.path, p.content);
+        const path = resolve(o.cwd, p.path);
+        await this.allowOutside("write", path, p.content);
+        await Bun.write(path, p.content);
         return {};
       },
     };
