@@ -32,6 +32,34 @@ export function sortModels<T extends ModelEntry>(models: T[]): T[] {
     .map((x) => x.m);
 }
 
+/** Resolve an exact model, a Claude family, or a model family that offers effort variants. */
+export function resolveWorkerModel(request: string, models: ModelEntry[], current?: string): string | undefined {
+  const normalize = (value: string) => value.toLowerCase().replace(/[^a-z0-9.]+/g, " ").trim();
+  const key = normalize(request);
+  if (current && normalize(current) === key) return current;
+  const exact = models.find(({ id, name }) => normalize(id) === key || normalize(name) === key);
+  if (exact) return exact.id;
+  const gptMajor = /^gpt (\d+) (terra|sol|astra|luna)$/.exec(key);
+  if (gptMajor) {
+    const variant = new RegExp(`^gpt ${gptMajor[1]}\\.\\d+ ${gptMajor[2]}$`);
+    return sortModels(models).find(({ id }) => variant.test(normalize(id)))?.id;
+  }
+  if (/^(haiku|sonnet|opus|fable)$/.test(key)) {
+    return sortModels(models).find(({ id, name }) => [id, name].some((value) => normalize(value).split(" ").includes(key)))?.id;
+  }
+  const effort = / (?:xhigh|high|medium|low)$/;
+  const matching = models.filter(({ id, name }) => [id, name].some((value) => {
+    const family = normalize(value).replace(effort, "");
+    if (family === key) return true;
+    // Accept a mistyped provider word if the rest of a versioned model name matches exactly.
+    const [vendor, ...rest] = family.split(" ");
+    const [typed, ...suffix] = key.split(" ");
+    if (!vendor || !typed || !/^\d/.test(rest[0] ?? "") || rest.length < 2 || rest.join(" ") !== suffix.join(" ")) return false;
+    return [vendor, typed].some((word, i) => [...word].some((_, j) => word.slice(0, j) + word.slice(j + 1) === (i ? vendor : typed)));
+  }));
+  return matching.find(({ id }) => / high$/.test(normalize(id)))?.id ?? matching[0]?.id;
+}
+
 /**
  * The one way a model is shown anywhere in codemax: the agent's own display name
  * ("Opus 5.5"), never its id ("opus", "claude-opus-5-5"). When the agent's list

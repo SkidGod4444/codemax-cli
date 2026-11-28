@@ -127,7 +127,7 @@ test("codex: a spawned agent's thread becomes subagent updates and can never end
         else if (m.method === "turn/start") {
           reply({ jsonrpc: "2.0", id: m.id, result: { turn: { id: "t1" } } });
           n("item/started", { threadId: "main", item: { id: "s1", type: "subAgentActivity", agentThreadId: "child", agentPath: "/root/explorer", kind: "started" } });
-          n("thread/started", { thread: { id: "child", agentNickname: "Ada", agentRole: "explorer" } });
+          n("thread/started", { thread: { id: "child", agentNickname: "Ada", agentRole: "explorer", model: "gpt-6.1-terra" } });
           n("item/started", { threadId: "child", item: { id: "k1", type: "commandExecution", command: "rg auth" } });
           n("item/agentMessage/delta", { threadId: "child", delta: "child chatter" });
           // Each thread reports its own cumulative totals: both count, neither eats the other's.
@@ -155,9 +155,10 @@ test("codex: a spawned agent's thread becomes subagent updates and can never end
   const usage = events.filter((e) => e.type === "usage").map((e) => [e.inputTokens, e.cacheReadTokens, e.outputTokens, e.contextSize]);
   expect(usage).toEqual([[600, 400, 50, 400000], [300, 0, 20, undefined], [100, 100, 10, undefined], [200, 0, 10, undefined]]);
   expect(events.filter((e) => e.type === "subagent")).toEqual([
-    { type: "subagent", id: "child", name: "explorer", status: "running" },
-    { type: "subagent", id: "child", name: "explorer", task: "Ada", status: "running" },
+    { type: "subagent", id: "child", task: undefined, status: "running" },
+    { type: "subagent", id: "child", name: "Codex", model: "gpt-6.1-terra", task: "explorer", status: "running" },
     { type: "subagent", id: "child", activity: "$ rg auth" },
+    { type: "subagent", id: "child", outputText: "child chatter", messageId: undefined },
     { type: "subagent", id: "child", status: "done" },
   ]);
 });

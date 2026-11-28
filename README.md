@@ -95,7 +95,9 @@ cd codemax-cli && bun install && bun link
 | `/ask codex <msg>` | One question to another agent |
 | `@file` | Attach a file to your message |
 | `/task` | The shared task: plan, who did what, where it stopped, files changed |
-| `/team <goal>` (or just ask: "split this between Claude and Codex") | Your agent splits the task into parts that touch different files; 2 to 4 agents, on models you pick, build the parts at the same time, each in its own copy of the project; codemax merges them into your folder and your agent checks the result |
+| Ask to delegate in chat | Your agent starts research or implementation workers across installed providers. The roster below the prompt shows each worker’s model, task, and live activity. |
+| `/team <goal>` | Pick 2 to 4 workers and approve the split before they build in parallel. CodeMax merges their changes and the lead checks the result. |
+| `/workers` | Open an individual CodeMax worker's or native Codex subagent's live transcript. In that view, **Ctrl+O** expands tool details, **Ctrl+X** stops a CodeMax worker, and **Esc** returns to chat. |
 | `/debate <goal>` | 2-3 agents, on models you pick, each propose a plan, argue it out, and a judge merges the best; then build it with your agent |
 | `Ctrl+G` or `/editor` | Write your message in your own editor |
 | `/copy`, `/export` | Copy the last reply; save the conversation as Markdown |
@@ -112,8 +114,16 @@ cd codemax-cli && bun install && bun link
 | **Ctrl+O** | Expand cut-off tool output and thinking |
 | Select with the mouse | Copies the text to your clipboard |
 | `/theme dark`, `light`, `auto` | Colour theme (auto follows your terminal) |
-| **Esc** | Stop the current turn |
+| **Esc** | Open worker controls during a team run, or interrupt a solo turn |
 | `/` | All commands |
+
+In a Git project, try “Spawn one Codex worker to research the parser and one Antigravity worker to review the tests.” You can specify a model for each worker or ask for multiple workers on the same model. Workers run in parallel within a batch, and the lead can use their findings to dispatch a follow-up batch. Up to eight workers can run per request.
+
+Open **Esc → Stop entire team** when you want to cancel the batch. To send a queued follow-up while delegated workers are still running, press **Ctrl+Enter** when the lead is free. Regular messages wait in the queue.
+
+While a research worker is running, a correction such as “use Gemini 4 Hydrogen instead of Flash” replaces the worker when exactly one live worker matches that model. You can also specify the effort variant, such as “Gemini 4 Hydrogen (Medium)”.
+
+An explicit request such as “Spawn one Gemini 4 Hydrogen agent, one Gemini 3.8 Flash agent, and one GPT-6.1 Terra agent to research wireless EV charging” launches all three workers immediately. Their roster rows remain visible while the lead summarizes.
 
 <details>
 <summary><b>Configuration</b></summary>

@@ -453,10 +453,15 @@ export class CodexEngine implements Engine {
 
   /** Notifications from a spawned agent's thread: start, latest step, usage, end. */
   private onChildThread(method: string, p: any, id: string) {
-    if (method === "thread/tokenUsage/updated" || method === "turn/tokenUsage/updated") return this.usageFrom(p, id);
+    if (method === "thread/tokenUsage/updated" || method === "turn/tokenUsage/updated") {
+      if (typeof p.tokenUsage?.model === "string") this.emit({ type: "subagent", id, model: p.tokenUsage.model });
+      return this.usageFrom(p, id);
+    }
     if (method === "thread/started") {
       const t = p.thread ?? {};
-      this.emit({ type: "subagent", id, name: t.agentRole ?? t.agentNickname, task: t.agentNickname && t.agentRole ? t.agentNickname : undefined, status: "running" });
+      this.emit({ type: "subagent", id, name: "Codex", model: typeof t.model === "string" ? t.model : undefined, task: t.agentRole, status: "running" });
+    } else if (method === "item/agentMessage/delta") {
+      if (typeof p.delta === "string") this.emit({ type: "subagent", id, outputText: p.delta, messageId: p.itemId });
     } else if (method === "item/started") {
       const it = p.item ?? {};
       const step = it.type === "commandExecution" ? `$ ${Array.isArray(it.command) ? it.command.join(" ") : it.command ?? ""}` : it.type === "fileChange" ? `edit ${(it.changes ?? []).map((c: any) => c.path).join(", ")}` : it.type === "mcpToolCall" ? `${it.server}/${it.tool}` : undefined;
@@ -513,7 +518,7 @@ export class CodexEngine implements Engine {
         const it = p.item ?? {};
         if (it.type === "agentMessage" || it.type === "userMessage" || it.type === "reasoning") break;
         if (it.type === "subAgentActivity") {
-          if (it.agentThreadId) this.emit({ type: "subagent", id: it.agentThreadId, name: agentName(it.agentPath), status: it.kind === "completed" ? "done" : it.kind === "failed" ? "failed" : "running" });
+          if (it.agentThreadId) this.emit({ type: "subagent", id: it.agentThreadId, task: typeof it.prompt === "string" ? it.prompt.slice(0, 100) : undefined, status: it.kind === "completed" ? "done" : it.kind === "failed" ? "failed" : "running" });
           break;
         }
         if (it.type === "fileChange" && it.id) {
@@ -711,11 +716,6 @@ export class CodexEngine implements Engine {
 
 function classify(msg: string) {
   return classifyError(msg);
-}
-
-/** "/root/explorer" → "explorer". */
-function agentName(path: unknown): string | undefined {
-  return typeof path === "string" && path ? path.split("/").filter(Boolean).pop() : undefined;
 }
 
 /** One Codex file change as a unified-style diff. Codex sends a unified diff for updates and the file's text for adds. */

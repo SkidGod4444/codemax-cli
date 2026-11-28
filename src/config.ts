@@ -31,7 +31,7 @@ export interface Config {
   autoSwitch: boolean;
   /** With autoSwitch: hand off to the next agent without asking first. */
   autoHandoff?: boolean;
-  /** A message that asks to share the work out among agents opens the /team picker (default on). */
+  /** A message that asks for delegation lets the lead dispatch CodeMax workers (default on). */
   teamOffer?: boolean;
   /** With autoSwitch, when every agent is out: wait for the first limit to reset and continue the task (default on). */
   waitForReset?: boolean;

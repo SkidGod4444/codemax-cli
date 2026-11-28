@@ -7,30 +7,32 @@ interface Row {
   name: string;
   task?: string;
   activity?: string;
-  status: "running" | "done" | "failed";
+  status: NonNullable<SubagentEvent["status"]>;
   startedAt: number;
   endedAt?: number;
+  lingerUntil?: number;
 }
 
 /** Finished agents stay visible this long, then leave the list. */
 const LINGER_MS = 4000;
-const MAX_ROWS = 4;
+const singleLine = (value: string) => value.replace(/\s+/g, " ").trim();
 
-/**
- * The agents the main agent spawned (Claude's Task/Agent tool, OpenCode's
- * task tool…), listed under the prompt the way Claude Code lists them:
- *
- *   ⏺ 2 agents running
- *     ⎿ Explore · find where auth is checked · Grep(requireAuth) · 12s
- *     ⎿ general-purpose · update the tests · Edit(test/auth.test.ts) · 4s
- *
- * Each row shows the agent's type, its task and its latest step. A finished
- * agent shows ✓ (or ✗) for a few seconds and then leaves the list.
- */
+function fit(value: string, width: number): string {
+  if (width <= 0) return "";
+  if (Bun.stringWidth(value) <= width) return value;
+  let prefix = "";
+  for (const char of value) {
+    if (Bun.stringWidth(prefix + char) >= width) break;
+    prefix += char;
+  }
+  return prefix.trimEnd() + "…";
+}
+/** CodeMax workers and provider-native subagents, shown under the prompt. */
 export class SubagentPanel {
   readonly box: BoxRenderable;
   private rows = new Map<string, Row>();
   private timer: ReturnType<typeof setInterval> | null = null;
+  private teamRows?: Set<string>;
 
   constructor(private renderer: CliRenderer) {
     this.box = new BoxRenderable(renderer, { id: "subagents", width: "100%", flexShrink: 0, flexDirection: "column", paddingX: 1 });
@@ -42,12 +44,18 @@ export class SubagentPanel {
   }
 
   update(e: SubagentEvent) {
+    if (e.id.startsWith("worker:") && e.status === "running") this.teamRows?.add(e.id);
     const prev = this.rows.get(e.id);
     const row: Row = prev ?? { id: e.id, name: e.name || "agent", status: "running", startedAt: Date.now() };
     if (e.name) row.name = e.name;
     if (e.task) row.task = e.task;
-    if (e.activity) row.activity = e.activity;
+    if (e.activity !== undefined) row.activity = e.activity;
     if (e.status) {
+      if (e.status === "running" && row.endedAt) {
+        row.startedAt = Date.now();
+        row.endedAt = undefined;
+        row.lingerUntil = undefined;
+      }
       if (e.status !== "running" && row.status === "running") row.endedAt = Date.now();
       row.status = e.status;
     }
@@ -55,10 +63,25 @@ export class SubagentPanel {
     this.render();
   }
 
-  /** The turn ended: anything still marked running is over too. */
-  endAll() {
-    for (const r of this.rows.values()) if (r.status === "running") {
-      r.status = "done";
+  /** Keep the team's finished rows through synthesis, then give them the normal linger. */
+  setTeamRunning(running: boolean) {
+    if (running) {
+      this.teamRows = new Set();
+    } else {
+      const until = Date.now() + LINGER_MS;
+      for (const id of this.teamRows ?? []) {
+        const row = this.rows.get(id);
+        if (row?.endedAt) row.lingerUntil = until;
+      }
+      this.teamRows = undefined;
+    }
+    this.render();
+  }
+
+  /** A lead turn ends its provider-native subagents. CodeMax owns its workers' lifetimes. */
+  endNative(ok: boolean) {
+    for (const r of this.rows.values()) if (r.id.startsWith("native:") && r.status === "running") {
+      r.status = ok ? "done" : "failed";
       r.endedAt = Date.now();
     }
     this.render();
@@ -71,7 +94,9 @@ export class SubagentPanel {
 
   render() {
     const now = Date.now();
-    for (const [id, r] of this.rows) if (r.endedAt && now - r.endedAt > LINGER_MS) this.rows.delete(id);
+    for (const [id, r] of this.rows) {
+      if (r.endedAt && !this.teamRows?.has(id) && now > (r.lingerUntil ?? r.endedAt + LINGER_MS)) this.rows.delete(id);
+    }
     for (const c of [...this.box.getChildren()]) c.destroyRecursively();
     const list = [...this.rows.values()];
     this.box.visible = list.length > 0;
@@ -89,13 +114,20 @@ export class SubagentPanel {
       }
     }, 1000);
     const running = this.running;
-    this.box.add(new TextRenderable(this.renderer, { content: `${G.bullet} ${running ? `${running} agent${running === 1 ? "" : "s"} running` : `${list.length} agent${list.length === 1 ? "" : "s"} finished`}`, fg: running ? C.accent : C.dim, wrapMode: "none", truncate: true, width: "100%" } as any));
-    const shown = [...list.filter((r) => r.status === "running"), ...list.filter((r) => r.status !== "running")].slice(0, MAX_ROWS);
+    this.box.add(new TextRenderable(this.renderer, { content: `Agents · ${running ? `${running} running` : `${list.length} finished`} · /workers for live output`, fg: running ? C.accent : C.dim, wrapMode: "none", truncate: true, width: "100%" } as any));
+    const capacity = Math.max(1, Math.floor(this.renderer.height / 3));
+    const shown = [...list.filter((r) => r.status === "running"), ...list.filter((r) => r.status !== "running")].slice(0, capacity);
     for (const r of shown) {
-      const mark = r.status === "done" ? "✓ " : r.status === "failed" ? "✗ " : "";
+      const mark = r.status === "done" ? "✓" : r.status === "failed" ? "✗" : r.status === "stopped" ? "■" : G.bullet;
       const secs = Math.round(((r.endedAt ?? now) - r.startedAt) / 1000);
-      const parts = [r.name, r.task, r.status === "running" ? r.activity : undefined, `${secs}s`].filter(Boolean).map((p) => String(p).replace(/\s+/g, " ").trim());
-      this.box.add(new TextRenderable(this.renderer, { content: `  ${G.nest} ${mark}${parts.join(" · ")}`, fg: r.status === "failed" ? C.error : r.status === "done" ? C.dim : undefined, wrapMode: "none", truncate: true, width: "100%" } as any));
+      const elapsed = `Elapsed ${secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`}`;
+      const width = this.renderer.width - 2;
+      const purpose = r.task ? ` · Purpose: ${singleLine(r.task)}` : "";
+      const base = `  ${mark} ${fit(singleLine(r.name), width - Bun.stringWidth(elapsed) - 7)} · ${elapsed}`;
+      const row = base + fit(purpose, width - Bun.stringWidth(base));
+      const activity = r.status === "running" && r.activity ? ` · ${singleLine(r.activity)}` : "";
+      const tail = width - Bun.stringWidth(row);
+      this.box.add(new TextRenderable(this.renderer, { content: row + (tail >= 6 ? fit(activity, tail) : ""), fg: r.status === "failed" ? C.error : r.status !== "running" ? C.dim : undefined, wrapMode: "none", width: "100%" } as any));
     }
     if (list.length > shown.length) this.box.add(new TextRenderable(this.renderer, { content: `    + ${list.length - shown.length} more`, fg: C.dimmer, wrapMode: "none" } as any));
   }

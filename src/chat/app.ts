@@ -44,6 +44,7 @@ import { TurnRecorder } from "../core/journal.ts";
 import { Awake, defaultAwakeDeps, recoverAwake } from "../core/awake.ts";
 import { buildReviewPrompt, forwardMessage, isForwardedNote, parseNote } from "../core/review.ts";
 import { applyPatch, copyPatch, leadPrompt, makeCopy, parseSplit, removeCopies, savePatch, splitOverlaps, splitPrompt, teamCost, conversationSoFar, teamIntent, teamRunDir, TEAM_MAX, workerPrompt, type TeamPart, type TeamResult } from "../core/team.ts";
+import { DELEGATION_MAX, DelegationReply, delegationPrompt, explicitResearchGroup, parseDelegation, workerModelCorrection, type DelegatedTask } from "../core/delegation.ts";
 import { critiquePrompt, debateCost, finalPlan, judgePrompt, parseSettled, proposalPrompt, roundsLabel, settledPrompt, UNTIL_SETTLED_MAX, type DebateRounds } from "../core/debate.ts";
 import { logoLines } from "./logo.ts";
 import { checkForUpdate, relaunch, RESTARTED_ENV, UPDATED_FROM_ENV, UPDATED_TO_ENV, updatePlan } from "../core/update.ts";
@@ -53,14 +54,14 @@ import { collectShared, expandCommand, nativeMcpSource, RULES_INLINE_CHARS, rule
 import { describeStatus, type McpStatus } from "../core/mcpstatus.ts";
 import { openInBrowser } from "../core/openurl.ts";
 import type { McpAction } from "../engines/types.ts";
-import { displayModelName, sortModels } from "./models.ts";
+import { displayModelName, resolveWorkerModel, sortModels, type ModelEntry } from "./models.ts";
 import { fmtDateTime12, fmtTime12 } from "../core/time.ts";
 import { TerminalStatus } from "../core/termstatus.ts";
 import { NotePanel, splitNote } from "./notes.ts";
 import { Onboarding, type OnboardingStep } from "./onboarding.ts";
 import { nextTip, TIPS } from "./tips.ts";
 import { SubagentPanel } from "./subagents.ts";
-import { agyOnlyModels, antigravityInstallPlan, antigravityLeftOut, installAntigravityServer, skipAntigravityMcp, unskipAntigravityMcp, type InstallPlan } from "../engines/antigravity.ts";
+import { agyOnlyModels, antigravityInstallPlan, antigravityLeftOut, antigravityMcpNames, disabledAntigravitySharedMcp, installAntigravityServer, rememberAntigravitySharedFailure, retryAntigravitySharedMcp, skipAntigravityMcp, unskipAntigravityMcp, type InstallPlan } from "../engines/antigravity.ts";
 
 const HOTKEY_NAMES: Record<string, string[]> = { "/": ["/", "_", "?"], "^": ["^", "6"] };
 const VERSION = pkg.version;
@@ -170,13 +171,14 @@ const NOTE_ARM_MS = 800;
 const QUESTION_TIMEOUT_MS = 5 * 60_000;
 /** Most side-agent notes sent automatically per task; more wait above the prompt. */
 const AUTO_FORWARD_CAP = 2;
+const MAX_MCP_RECOVERIES = 8;
 
 interface Active {
   agent: AgentId;
   name: string;
   engine: Engine;
   /** `model`: the model the agent reported for this turn (usage), when it does. */
-  turn: { block: AgentBlock; tools: Set<string>; startedAt: number; tokens: number; chars: number; verb: string; rec?: TurnRecorder; model?: string; edited?: boolean; step?: string; stats?: TurnStats } | null;
+  turn: { block: AgentBlock; tools: Set<string>; startedAt: number; tokens: number; chars: number; verb: string; rec?: TurnRecorder; model?: string; edited?: boolean; step?: string; stats?: TurnStats; delegation?: DelegationReply; mcpFailure?: NonNullable<ReturnType<typeof agentSetupFailure>> } | null;
   replay: AgentBlock | null;
   unsubscribe: () => void;
   mode?: string;
@@ -185,7 +187,27 @@ interface Active {
   context?: { used: number; size: number };
   /** Where it works, when not the project folder (a /team worker's copy). */
   cwd?: string;
+  workerId?: string;
+  superseded?: () => boolean;
 }
+
+type WorkerEntry = { agent: AgentId; model?: string; modelName?: string };
+interface WorkerView {
+  id: string;
+  name: string;
+  task: string;
+  activity: string;
+  status: "running" | "done" | "failed" | "stopped";
+  transcript: Transcript;
+  stop?: () => void;
+  tools: Map<string, { title: string; status: string }>;
+  completed: number;
+  nativeBlock?: AgentBlock;
+}
+
+type DelegationJob = { id: string; task: DelegatedTask; active?: Active; models?: ModelEntry[]; nextModel?: string; settled?: boolean };
+type TeamRun = { planners: Active[]; actives: Active[]; stopped: boolean; lead?: Active; jobs?: DelegationJob[]; corrections?: string[]; steering?: Promise<void> };
+type DelegationContext = { lead: Active; goal: string; report: string; models: ModelEntry[] };
 
 interface Builtin {
   name: string;
@@ -202,6 +224,7 @@ export class ChatApp {
   private palette: Palette | null = null;
   /** The open dialog (a permission prompt or an agent's question); one at a time, the rest queue. */
   private permission: PermissionDialog | QuestionDialog | null = null;
+  private permissionEngine: Engine | null = null;
   /** First-run setup (or /setup), shown where permission prompts go. */
   private onboarding: Onboarding | null = null;
   /** Ends the setup screen (Esc, the last step, or Ctrl+C). */
@@ -256,6 +279,10 @@ export class ChatApp {
   private notes: { ts: number; agent: AgentId; name: string; text: string }[] = [];
   private notePanel: NotePanel;
   private subagents: SubagentPanel;
+  private readonly transcriptHost: BoxRenderable;
+  private readonly workerHeader: TextRenderable;
+  private readonly workerViews = new Map<string, WorkerView>();
+  private viewingWorker?: WorkerView;
   private samePlanNoted = false;
   private noteArmTimer: ReturnType<typeof setTimeout> | null = null;
   /** Plan limits each agent reported, by window ("five_hour", "seven_day"…). */
@@ -322,7 +349,12 @@ export class ChatApp {
 
     const root = new BoxRenderable(renderer, { id: "chat-root", width: "100%", height: "100%", flexDirection: "column" });
     this.transcript = new Transcript(renderer);
-    root.add(this.transcript.box);
+    this.transcriptHost = new BoxRenderable(renderer, { id: "transcript-host", width: "100%", flexGrow: 1, flexShrink: 1, flexDirection: "column" });
+    this.workerHeader = new TextRenderable(renderer, { id: "worker-heading", width: "100%", height: 1, flexShrink: 0, fg: C.accent, wrapMode: "none", truncate: true });
+    this.workerHeader.visible = false;
+    this.transcriptHost.add(this.workerHeader);
+    this.transcriptHost.add(this.transcript.box);
+    root.add(this.transcriptHost);
     // Claude Code's spacing: a blank line between the transcript and the spinner, and again above the prompt.
     this.working = new TextRenderable(renderer, { id: "working", content: "", fg: C.dim, height: 1, width: "100%", flexShrink: 0, wrapMode: "none", truncate: true, marginTop: 1 } as any);
     this.working.visible = false;
@@ -360,7 +392,7 @@ export class ChatApp {
     inputRow.add(this.input);
     this.inputWrap.add(inputRow);
     root.add(this.inputWrap);
-    // Subagents the main agent spawned, under the prompt like Claude Code's agent list.
+    // Native subagents and CodeMax workers share the roster under the prompt.
     this.subagents = new SubagentPanel(renderer);
     root.add(this.subagents.box);
     this.shortcuts = new BoxRenderable(renderer, { id: "shortcuts", width: "100%", flexShrink: 0, flexDirection: "column", paddingX: 2 });
@@ -419,6 +451,7 @@ export class ChatApp {
       this.fitInput();
       this.palette?.render();
       this.threadPicker?.render();
+      if (this.subagents.box.visible) this.subagents.render();
       if (this.permission instanceof PermissionDialog) this.permission.relayout();
       this.renderFooter();
     }));
@@ -732,6 +765,24 @@ export class ChatApp {
       this.permission.handleKey(key);
       return;
     }
+    if (!this.palette && this.viewingWorker && key.name === "escape") {
+      key.stopPropagation();
+      this.closeWorkerView();
+      return;
+    }
+    if (!this.palette && this.viewingWorker) {
+      if (key.ctrl && key.name === "x") {
+        key.stopPropagation();
+        this.viewingWorker.stop?.();
+        return;
+      }
+      if (key.name === "pageup" || key.name === "pagedown" || key.name === "end" && !this.input.plainText) {
+        key.stopPropagation();
+        if (key.name === "end") this.viewingWorker.transcript.followLatest();
+        else this.viewingWorker.transcript.page(key.name === "pageup" ? -1 : 1);
+        return;
+      }
+    }
     if (this.palette) {
       if (this.palette.handleKey(key)) {
         key.stopPropagation();
@@ -762,9 +813,8 @@ export class ChatApp {
     }
     if (key.name === "escape" && this.team && !this.permission && this.paletteKind !== "handoff") {
       key.stopPropagation();
-      this.team.stopped = true;
-      for (const a of [...this.team.planners, ...this.team.actives]) void a.engine.cancel().catch(() => {});
-      this.setFlash("stopping the team…");
+      if (this.input.plainText) this.input.clear();
+      else this.openWorkers();
       return;
     }
     if (key.name === "escape" && this.debate && !this.permission) {
@@ -825,7 +875,7 @@ export class ChatApp {
     }
     if (key.name === "o" && key.ctrl) {
       key.stopPropagation();
-      this.setFlash(this.transcript.toggleExpanded() ? "showing full output · ctrl+o to collapse" : "output collapsed");
+      this.setFlash((this.viewingWorker?.transcript ?? this.transcript).toggleExpanded() ? "showing full output · ctrl+o to collapse" : "output collapsed");
       return;
     }
     // Ctrl+G: write the message in your own editor (Claude Code's and OpenCode's key).
@@ -838,9 +888,12 @@ export class ChatApp {
       key.stopPropagation();
       const now = Date.now();
       // What Ctrl+C did (debug log): interrupt, clear the prompt, arm the quit, or quit.
-      const action = this.active?.turn ? "interrupt" : this.input.plainText ? "clear-prompt" : now - this.lastCtrlC < 2000 ? "quit" : "arm-quit";
+      const action = this.active?.turn || this.team ? "interrupt" : this.input.plainText ? "clear-prompt" : now - this.lastCtrlC < 2000 ? "quit" : "arm-quit";
       debugEvent("ctrl-c", { action, sinceLastMs: this.lastCtrlC ? now - this.lastCtrlC : undefined });
-      if (this.active?.turn) {
+      if (this.team && !this.team.stopped) {
+        this.stopTeam(this.team);
+        this.setFlash("stopping the team…");
+      } else if (this.active?.turn) {
         void this.active.engine.cancel();
         this.setFlash("interrupting… (ctrl+c again to quit)");
       } else if (this.input.plainText) {
@@ -997,6 +1050,7 @@ export class ChatApp {
     this.rotateTip();
     // Busy also while the agent is still starting or a message is on its way (its snapshot):
     // a second message then queues instead of reaching a half-started agent or racing the first.
+    if (this.retargetWorker(text)) return;
     const busy = this.busy();
     // Built-in commands run at once, even mid-turn (/config, /model, /theme…); only those that
     // start agent work wait. The agent's own commands are messages to it, so they queue.
@@ -1013,29 +1067,14 @@ export class ChatApp {
       this.transcript.note("no agent running — /switch to start one", C.warn);
       return;
     }
-    const route = this.routeFor(text);
-    if (route && route !== this.active.agent && !this.active.turn) return this.askAgent(route, text, `routed to ${route} by rule`);
     // Busy, or earlier messages still waiting: this one goes behind them, never ahead.
     if (this.busy() || this.queue.length) {
       this.enqueue(text);
       return;
     }
-    if (this.offerTeam(this.active, text)) return;
+    const route = this.routeFor(text);
+    if (route && route !== this.active.agent && !this.delegationRequested(this.active, text)) return this.askAgent(route, text, `routed to ${route} by rule`);
     await this.send(this.active, text);
-  }
-
-  /**
-   * A message that asks to share the work out among agents ("split this between Claude and
-   * Codex", "delegate the tests to another agent"): the team picker opens with it as the goal.
-   * Esc there sends the message to this agent alone. /config → When a message asks to delegate.
-   */
-  private offerTeam(active: Active, text: string): boolean {
-    const wants = this.config.teamOffer !== false && !this.team && !this.debate && active === this.active && !active.turn && !this.queue.length && !isForwardedNote(text) ? teamIntent(text) : null;
-    if (!wants || !this.inGitRepo()) return false;
-    debugEvent("team-intent", { named: wants.named.length, chars: text.length });
-    this.transcript.note("this asks for the work to be shared out: opening /team · Esc sends it as an ordinary message", C.dim);
-    this.openTeam(text, { named: wants.named, send: () => void this.send(active, text) });
-    return true;
   }
 
   /** Is the project a git repository (a team works in copies made with git)? Asked once. */
@@ -1083,7 +1122,7 @@ export class ChatApp {
     if (this.active?.turn) return this.transcript.note("the agent is working; Esc first, then /rewind", C.warn);
     if (this.verifying) return this.transcript.note("the checks are running; Esc first, then /rewind", C.warn);
     if (this.debate) return this.transcript.note("a debate is reading the code; Esc stops it, then /rewind", C.warn);
-    if (this.team) return this.transcript.note("a team is building; Esc stops it, then /rewind", C.warn);
+    if (this.team) return this.transcript.note("a team is building; use /workers to stop it, then /rewind", C.warn);
     if (!this.config.checkpoints) return this.transcript.note("rewind needs snapshots: /config → Snapshots for /undo → on", C.warn);
     const mine = [...this.checkpoints].reverse().filter((c) => c.message !== undefined && !c.label.startsWith("before rewind: "));
     // Older snapshots of this thread (ones from before threads carry none and are kept).
@@ -1218,7 +1257,7 @@ export class ChatApp {
     if (this.active?.turn) return this.transcript.note("the agent is working; Esc first, then /undo", C.warn);
     if (this.verifying) return this.transcript.note("the checks are running; Esc first, then /undo", C.warn);
     if (this.debate) return this.transcript.note("a debate is reading the code; Esc stops it, then /undo", C.warn);
-    if (this.team) return this.transcript.note("a team is building; Esc stops it, then /undo", C.warn);
+    if (this.team) return this.transcript.note("a team is building; use /workers to stop it, then /undo", C.warn);
     // Look before taking it: an undo that finds nothing changed keeps the snapshot for later.
     const cp = this.checkpoints.at(-1) ?? (await listCheckpoints(this.cwd, 1))[0];
     if (!cp) return this.transcript.note("no checkpoint to restore (checkpoints need a git repo)", C.warn);
@@ -1278,7 +1317,7 @@ export class ChatApp {
     this.transcript.divider(`${why} · ${adapter.name}`);
     this.transcript.user(text);
     try {
-      await engine.start({ cwd: this.cwd, questions: this.config.questions !== "off", instructions: this.narration(agent), mcpServers: this.sharedMcp(agent) });
+      await engine.start({ cwd: this.cwd, questions: this.config.questions !== "off", instructions: this.narration(agent), ...this.mcpSetup(agent) });
       const brief = this.ledger.turns().length ? await buildBrief({ ledger: this.ledger, cwd: this.cwd, to: agent, from: this.active?.agent, config: this.config, purpose: "context" }) : "";
       const body = this.withAttachments(text);
       await this.checkpoint(side, text);
@@ -1532,14 +1571,284 @@ export class ChatApp {
 
   // ---------- /team: several agents build one task at the same time (core/team.ts) ----------
 
-  /** A running /team: the lead while it splits the task (it only plans), the workers, and whether you stopped it (Esc). */
-  private team: { planners: Active[]; actives: Active[]; stopped: boolean } | null = null;
+  /** Shared lifecycle for /team and delegation from the prompt. */
+  private team: TeamRun | null = null;
+
+  private lastDelegation?: DelegationContext;
+
+  private ensureWorkerView(id: string, name: string, title: string): WorkerView {
+    let view = this.workerViews.get(id);
+    if (!view) {
+      const oldest = [...this.workerViews.values()].find((item) => item.status !== "running" && item !== this.viewingWorker);
+      if (this.workerViews.size >= 24 && oldest) {
+        this.workerViews.delete(oldest.id);
+        oldest.transcript.box.destroyRecursively();
+      }
+      view = { id, name, task: safeDeep(title), status: "running", activity: "Starting", transcript: new Transcript(this.renderer, `worker-transcript-${id}`, false), tools: new Map(), completed: 0 };
+      this.workerViews.set(id, view);
+      this.transcriptHost.add(view.transcript.box);
+      view.transcript.box.visible = false;
+    }
+    return view;
+  }
+
+  private openWorkers() {
+    if (!this.workerViews.size && !this.team) return this.transcript.note("No worker activity in this session yet.", C.dim);
+    this.closePalette();
+    const team = this.team;
+    const rows = [...this.workerViews.values()].reverse();
+    const items: PaletteItem[] = rows.map((worker) => ({
+      label: worker.task, description: `${worker.name} · ${worker.status === "running" ? worker.activity : worker.status}`, value: worker.id,
+    }));
+    if (team && !team.stopped) items.push({ label: "Stop entire team", description: "Cancel every worker and the lead", value: "stop", weight: -1 });
+    this.paletteKind = "picker";
+    this.palette = new Palette(this.renderer, {
+      title: "Workers · Enter to inspect · Esc back",
+      items,
+      onPick: (item) => {
+        this.closePalette();
+        if (item.value === "stop") {
+          if (team && this.team === team) {
+            this.stopTeam(team);
+            this.setFlash("stopping the team…");
+          }
+          return;
+        }
+        const worker = this.workerViews.get(item.value);
+        if (!worker) return;
+        this.closeWorkerView();
+        this.viewingWorker = worker;
+        this.transcript.box.visible = false;
+        worker.transcript.box.visible = true;
+        this.workerHeader.visible = true;
+        this.refreshWorkerHeader(worker);
+        worker.transcript.followLatest();
+        this.renderFooter();
+      },
+      onClose: () => this.closePalette(),
+    }, this.paletteAnchor);
+    this.renderer.root.add(this.palette.box);
+  }
+
+  private onNativeWorker(active: Active, e: Extract<EngineEvent, { type: "subagent" }>) {
+    const id = `native:${e.id}`;
+    if (active.agent !== "codex") {
+      this.subagents.update({ ...e, id });
+      return;
+    }
+    const view = this.ensureWorkerView(id, "Codex · Model unavailable", e.task || "Delegated task");
+    if (e.model) view.name = `Codex · ${displayModelName(e.model, active.engine.info?.models)}`;
+    if (e.task && (view.task === "Delegated task" || e.task.length > view.task.length)) view.task = e.task.replace(/\s+/g, " ").slice(0, 100);
+    if (e.activity && e.activity !== view.activity) {
+      view.activity = e.activity;
+      view.transcript.note(e.activity);
+    }
+    if (e.outputText) (view.nativeBlock ??= view.transcript.agent()).append(e.outputText, e.messageId);
+    if (e.status) view.status = e.status;
+    if (e.status || e.name || e.model || e.task || e.activity) {
+      this.subagents.update({ type: "subagent", id, name: view.name, task: view.task, status: e.status, activity: e.activity });
+      this.refreshWorkerHeader(view);
+    }
+  }
+
+  private closeWorkerView() {
+    if (!this.viewingWorker) return;
+    this.viewingWorker.transcript.box.visible = false;
+    this.viewingWorker = undefined;
+    this.workerHeader.visible = false;
+    this.transcript.box.visible = true;
+    this.transcript.scrollToEnd();
+    this.renderFooter();
+  }
+
+  private refreshWorkerHeader(worker: WorkerView) {
+    if (this.viewingWorker === worker) {
+      this.workerHeader.content = `${worker.task} · ${worker.name} · ${worker.status === "running" ? worker.activity : worker.status}`;
+    }
+  }
+
+  private workerActivity(worker: WorkerView, activity: string) {
+    if (worker.activity === activity || worker.status !== "running" || this.closed) return;
+    worker.activity = activity;
+    this.subagents.update({ type: "subagent", id: worker.id, activity });
+    this.refreshWorkerHeader(worker);
+  }
+
+  private workerTool(worker: WorkerView, event: Extract<EngineEvent, { type: "tool_call" | "tool_update" }>) {
+    const previous = worker.tools.get(event.id);
+    const status = event.status ?? previous?.status ?? "in_progress";
+    const input = event.input as { query?: unknown } | undefined;
+    const title = (event.title ?? previous?.title ?? "Tool").replace(/^Running\s+/i, "");
+    const query = typeof input?.query === "string" && /^search_web$/i.test(title) ? input.query.replace(/\s+/g, " ").slice(0, 80) : "";
+    const label = query ? `Web search · ${query}` : /^search_web$/i.test(title) ? previous?.title ?? "Web search" : title;
+    worker.tools.set(event.id, { title: label, status });
+    const finished = (value?: string) => value === "completed" || value === "failed";
+    if (finished(status) && !finished(previous?.status)) worker.completed++;
+    const pending = [...worker.tools.values()].filter((tool) => !finished(tool.status));
+    const current = pending.at(-1)?.title;
+    const detail = current ? `${current}${pending.length > 1 ? ` (+${pending.length - 1})` : ""}` : status === "failed" ? `Failed · ${label}` : `Finished · ${label}`;
+    this.workerActivity(worker, `${detail}${worker.completed ? ` · ${worker.completed} tool${worker.completed === 1 ? "" : "s"} finished` : ""}`);
+    return label;
+  }
+
+  private delegationCorrection(lead: Active, text: string) {
+    const prior = this.lastDelegation;
+    const model = prior?.lead === lead && workerModelCorrection(text);
+    if (!model || !prior) return undefined;
+    const known = resolveWorkerModel(model, prior.models);
+    if (known || /^(?:gemini|claude|gpt|grok|opus|sonnet|haiku|fable)\b/i.test(model)) return { prior, model: known ?? model };
+    return undefined;
+  }
+
+  private delegationRequested(lead: Active, text: string): boolean {
+    return this.config.teamOffer !== false && (!!explicitResearchGroup(text) || !!teamIntent(text) || !!this.delegationCorrection(lead, text));
+  }
+
+  private retargetWorker(text: string): boolean {
+    const team = this.team;
+    const request = team?.lead && !team.stopped && workerModelCorrection(text);
+    if (!team || !request) return false;
+    const matches = (team.jobs ?? []).flatMap((job) => {
+      const info = job.active?.engine.info;
+      if (job.settled || job.task.role !== "research" || !info) return [];
+      const model = resolveWorkerModel(request, info.models ?? [], info.currentModel);
+      return model ? [{ job, model, info }] : [];
+    });
+    if (matches.length !== 1) return false;
+    const { job, model, info } = matches[0]!;
+    const name = displayModelName(model, info.models);
+    this.transcript.user(text);
+    this.ledger.addTurns([{ ts: Date.now(), agent: team.lead!.agent, sessionId: team.lead!.engine.session?.id ?? "?", role: "user", text }]);
+    (team.corrections ??= []).push(`${text} → ${job.task.title} on ${name}`);
+    if (model === info.currentModel && !job.nextModel) {
+      this.transcript.note(`${job.task.title} is already on ${name}`, C.dim);
+      return true;
+    }
+    job.nextModel = model;
+    this.subagents.update({ type: "subagent", id: job.id, activity: `Switching to ${name}` });
+    this.transcript.note(`Switching ${job.task.title} to ${name}`, C.dim);
+    if (job.active?.turn) void job.active.engine.cancel().catch(() => {});
+    return true;
+  }
+
+
+  private stopTeam(team: TeamRun) {
+    team.stopped = true;
+    const agents = new Set([...team.planners, ...team.actives, ...(team.lead ? [team.lead] : [])]);
+    for (const a of agents) if (a.turn) void a.engine.cancel().catch(() => {});
+  }
+
+  private async askTeamAgent(active: Active, prompt: string) {
+    let reply = "";
+    const result = await this.runTurn(active, prompt, { record: false, journal: false, onReply: (text) => (reply = text) });
+    const failed = isLimitNotice(reply) || agentSetupFailure(reply);
+    return { reply, stop: failed ? "error" : (result?.stop ?? "error") };
+  }
+
+  private async runTeamWorker(team: TeamRun, entry: WorkerEntry, title: string, cwd: string, prompt: string, options?: { prepare: () => Promise<void>; research: boolean; job: DelegationJob }): Promise<{ worker?: string; reply: string; stop: StopReason }> {
+    const job = options?.job;
+    const id = job?.id ?? `worker:${crypto.randomUUID()}`;
+    const superseded = () => !!job?.nextModel;
+    let cancelled = false;
+    const stopped = () => cancelled || team.stopped || this.closed || superseded();
+    const startedAt = Date.now();
+    let name = this.entryLabel(entry);
+    let active: Active | undefined;
+    let stop: StopReason = "error";
+    let replyChars = 0;
+    const view = this.ensureWorkerView(id, name, title);
+    const workerView = view;
+    view.tools.clear();
+    view.completed = 0;
+    view.stop = () => {
+      if (view.status !== "running" || cancelled) return;
+      cancelled = true;
+      this.workerActivity(view, "Stopping");
+      if (active?.turn) void active.engine.cancel().catch(() => {});
+    };
+    const update = (activity: string, status: "running" | "done" | "failed") => {
+      if (this.closed) return;
+      workerView.name = safeDeep(name);
+      workerView.activity = activity;
+      workerView.status = cancelled || team.stopped || stop === "cancelled" && status !== "running" ? "stopped" : status;
+      this.subagents.update({ type: "subagent", id, name: workerView.name, task: workerView.task, activity, status: workerView.status });
+      this.refreshWorkerHeader(workerView);
+    };
+    update(options ? "Preparing workspace" : "Starting", "running");
+    try {
+      await options?.prepare();
+      if (stopped()) return { reply: "", stop: (stop = "cancelled") };
+      const blocked = this.checkBlockers(entry.agent);
+      if (blocked.length) throw new Error(blocked[0]!.message);
+      const engine = this.engineFactory(entry.agent);
+      const worker: Active = { agent: entry.agent, name, engine, turn: null, replay: null, unsubscribe: () => {}, commands: [], cwd, workerId: id, superseded: () => superseded() || cancelled };
+      active = worker;
+      if (job) job.active = worker;
+      team.actives.push(worker);
+      this.side.add(worker);
+      worker.unsubscribe = engine.onEvent((e) => this.onEngineEvent(worker, safeDeep(e)));
+      update("Starting", "running");
+      const info = await engine.start({ cwd, questions: false, instructions: this.narration(entry.agent, cwd), ...this.mcpSetup(entry.agent) });
+      worker.mode = info.currentMode;
+      if (job) job.models = info.models;
+      if (stopped()) return { reply: "", stop: (stop = "cancelled") };
+      let model = entry.model;
+      if (model && options) {
+        model = resolveWorkerModel(model, info.models ?? [], info.currentModel);
+        if (!model) throw new Error(`model "${entry.model}" is unavailable on ${getAdapter(entry.agent).name}`);
+      }
+      if (model && model !== engine.info?.currentModel) {
+        if (options && !engine.setModel) throw new Error(`cannot select model "${model}"`);
+        await engine.setModel?.(model).catch((e) => {
+          if (options) throw e;
+          this.transcript.note(`${name}: could not switch model (${cleanError(e).slice(0, 100)})`, C.warn);
+        });
+      }
+      if (stopped()) return { reply: "", stop: (stop = "cancelled") };
+      const actual = engine.info?.currentModel;
+      name = worker.name = this.entryLabel({ agent: entry.agent, model: actual, modelName: actual ? displayModelName(actual, info.models) : undefined });
+      const plan = options?.research && info.modes.find((mode) => modeKey(mode.id) === "plan");
+      if (plan && engine.setMode) await engine.setMode(plan.id).catch(() => {});
+      if (stopped()) return { reply: "", stop: (stop = "cancelled") };
+      update("Working", "running");
+      const result = await this.askTeamAgent(worker, prompt);
+      stop = cancelled || team.stopped ? "cancelled" : result.stop;
+      replyChars = result.reply.length;
+      return { ...result, stop, worker: name };
+    } catch (e) {
+      const reply = cleanError(String((e as Error)?.message ?? e)).slice(0, 250);
+      if (!this.closed && !team.stopped) workerView.transcript.error(`${name} · ${title}: ${reply}`);
+      return { reply, stop };
+    } finally {
+      debugEvent("team-worker-end", { agent: entry.agent, stop, ms: Date.now() - startedAt, replyChars });
+      if (!superseded() || team.stopped) update("", stop === "end_turn" && !team.stopped ? "done" : "failed");
+      workerView.stop = undefined;
+      if (job) job.active = undefined;
+      if (active) {
+        const worker = active;
+        worker.unsubscribe();
+        this.side.delete(worker);
+        this.permissionQueue = this.permissionQueue.filter((p) => p.engine !== worker.engine);
+        if (this.permissionEngine === worker.engine) {
+          this.permission?.destroy();
+          this.permission = null;
+          this.permissionEngine = null;
+          if (!this.closed) {
+            this.term.answered(false);
+            this.showNextPermission();
+          }
+        }
+        await worker.engine.close().catch(() => {});
+        team.actives = team.actives.filter((a) => a !== worker);
+      }
+    }
+  }
 
   /** /team <goal>: choose 2 to TEAM_MAX workers, each an agent and the model it builds on, then start. */
-  private openTeam(goal: string, asked?: { named: string[]; send: () => void }) {
+  private openTeam(goal: string) {
     goal = goal.trim();
     if (!goal) return this.transcript.note("usage: /team <goal> · a lead splits the task, 2 or more agents build the parts at the same time, the lead checks the result", C.warn);
-    if (this.team || this.debate) return this.transcript.note(`a ${this.team ? "team" : "debate"} is already running · Esc stops it`, C.warn);
+    if (this.team || this.debate) return this.transcript.note(`a ${this.team ? "team is already running · /workers to manage it" : "debate is already running · Esc stops it"}`, C.warn);
     if (!this.active) return this.transcript.note("no agent running — /switch to start one (it leads the team)", C.warn);
     if (!this.inGitRepo()) return this.transcript.note("/team needs a git repository: each agent works in a copy made with git", C.warn);
     const ok = (a: AgentId) => !!this.detect.get(a)?.installed && !!this.detect.get(a)?.engine;
@@ -1550,18 +1859,7 @@ export class ChatApp {
       if (entries.length < 2 && ok(e.agent) && !entries.some((x) => x.agent === e.agent && x.model === e.model)) entries.push(e);
     };
     add(this.chainEntry(this.active.agent) ?? { agent: this.active.agent });
-    // The agents your message named come first, then the next ones in your handoff order.
-    for (const id of asked?.named ?? []) if (id !== this.active.agent && ok(id as AgentId) && entries.length < TEAM_MAX && !entries.some((x) => x.agent === id)) entries.push(this.chainEntry(id as AgentId) ?? { agent: id as AgentId });
     for (const e of this.chain()) add(e);
-    let leave = () => this.closePalette();
-    if (asked) {
-      // Esc: not a team after all. The message goes to your agent as it is.
-      leave = () => {
-        this.closePalette();
-        debugEvent("team-intent-declined", {});
-        asked.send();
-      };
-    }
     const show = () => {
       this.closePalette();
       this.paletteKind = "modes";
@@ -1571,12 +1869,12 @@ export class ChatApp {
         { label: `Split the task (${entries.length} workers)`, description: entries.length < 2 ? "add at least two" : teamCost(entries.length), value: "start", disabled: entries.length < 2 },
       ].map((it, i) => ({ ...it, weight: 100 - i }));
       this.palette = new Palette(this.renderer, {
-        title: asked ? `Share this out among a team? · 2 to ${TEAM_MAX} agents, each on a model you choose · Esc sends it to ${this.active?.name ?? "your agent"} alone` : `Team: who builds? · 2 to ${TEAM_MAX} agents, each on a model you choose · Esc cancels`,
+        title: `Team: who builds? · 2 to ${TEAM_MAX} agents, each on a model you choose · Esc cancels`,
         items,
         onPick: (it) => {
           if (it.value === "start") {
             this.closePalette();
-            return void this.runTeam([...entries], goal, !!asked);
+            return void this.runTeam([...entries], goal);
           }
           if (it.value.startsWith("e:")) {
             entries.splice(Number(it.value.slice(2)), 1);
@@ -1596,7 +1894,7 @@ export class ChatApp {
           }, this.paletteAnchor);
           this.renderer.root.add(this.palette.box);
         },
-        onClose: () => leave(),
+        onClose: () => this.closePalette(),
       }, this.paletteAnchor);
       this.renderer.root.add(this.palette.box);
     };
@@ -1636,53 +1934,24 @@ export class ChatApp {
    * and your agent gets the result to check. Usage counts; the work of the parts is not journaled,
    * the lead's check is an ordinary turn.
    */
-  private async runTeam(entries: { agent: AgentId; model?: string; modelName?: string }[], goal: string, fromMessage = false) {
+  private async runTeam(entries: WorkerEntry[], goal: string) {
     const main = this.active;
     if (this.team || this.debate || entries.length < 2 || !main) return;
     // The lead splits the task in your agent's own session: it has to be free.
     if (main.turn) return this.transcript.note(`${main.name} is working; Esc stops the turn, then /team again`, C.warn);
     const t0 = Date.now();
-    const team = { planners: [] as Active[], actives: [] as Active[], stopped: false };
+    const team: TeamRun = { planners: [], actives: [], stopped: false };
     this.team = team;
+    this.subagents.setTeamRunning(true);
     const names = entries.map((e) => this.entryLabel(e));
     this.transcript.divider(`team · ${names.join(" + ")}`);
-    this.transcript.note(`${teamCost(entries.length)} · Esc stops`, C.dim);
+    this.transcript.note(`${teamCost(entries.length)} · /workers to inspect or stop`, C.dim);
     debugEvent("team-start", { workers: entries.length, agents: entries.map((e) => e.agent) });
     this.renderFooter();
     let runDir: string | null = null;
     const copies: string[] = [];
     let keep = false;
     let results: TeamResult[] | null = null;
-    // A team that came from a message of yours and built nothing: the message goes back in the prompt, never lost.
-    const giveBack = () => {
-      if (!fromMessage || this.closed || this.input.plainText) return;
-      this.input.setText(goal);
-      this.transcript.note(`your message is back in the prompt · Enter sends it to ${main.name} alone`, C.dim);
-    };
-    const started: Active[] = [];
-    const start = async (entry: { agent: AgentId; model?: string }, name: string, cwd: string) => {
-      const plan = false;
-      const blocked = this.checkBlockers(entry.agent);
-      if (blocked.length) throw new Error(`${getAdapter(entry.agent).name} not started: ${blocked[0]!.message}`);
-      const engine = this.engineFactory(entry.agent);
-      const a: Active = { agent: entry.agent, name, engine, turn: null, replay: null, unsubscribe: () => {}, commands: [], cwd };
-      this.side.add(a);
-      a.unsubscribe = engine.onEvent((e) => this.onEngineEvent(a, safeDeep(e)));
-      started.push(a);
-      (plan ? team.planners : team.actives).push(a);
-      await engine.start({ cwd, questions: false, instructions: plan ? undefined : this.narration(entry.agent), mcpServers: plan ? [] : this.sharedMcp(entry.agent), mcpDisabled: [...(this.mcpDisabled.get(entry.agent) ?? [])] });
-      if (entry.model && engine.setModel && engine.info?.currentModel !== entry.model) await engine.setModel(entry.model).catch((e: any) => this.transcript.note(`${name}: could not switch model (${String(e?.message ?? e).slice(0, 100)})`, C.warn));
-      if (plan && engine.setMode && engine.info?.modes.some((m) => m.id === "plan")) await engine.setMode("plan").catch(() => {});
-      return a;
-    };
-    const ask = async (a: Active, prompt: string) => {
-      let reply = "";
-      const r = await this.runTurn(a, prompt, { record: false, journal: false, onReply: (x) => (reply = x) }).catch((e: any) => {
-        this.transcript.error(`${a.name}: ${String(e?.message ?? e).slice(0, 200)}`);
-        return undefined;
-      });
-      return { reply, stop: r?.stop ?? "error" };
-    };
     try {
       // The lead is your own agent, in its own session: it splits the task knowing everything you
       // discussed. It only plans here (plan mode where it has one; whatever it asks to do is refused).
@@ -1696,28 +1965,32 @@ export class ChatApp {
       if (toPlan) await lead.engine.setMode!(planMode!).catch(() => {});
       let split: { reply: string; stop: string };
       try {
-        split = await ask(lead, splitPrompt(goal, names.map((name) => ({ name }))));
+        if (team.stopped || this.closed) return;
+        split = await this.askTeamAgent(lead, splitPrompt(goal, names.map((name) => ({ name }))));
       } finally {
         team.planners.length = 0;
         if (toPlan) await lead.engine.setMode!(was!).then(() => (lead.mode = was)).catch(() => this.transcript.note(`${lead.name} is still in plan mode (it could not be put back): Shift+Tab or /mode`, C.warn));
         this.renderFooter();
       }
-      if (team.stopped) return void (this.transcript.note("team stopped", C.warn), giveBack());
+      if (team.stopped) return this.transcript.note("team stopped", C.warn);
       const parts = parseSplit(split.reply, entries.length);
       debugEvent("team-split", { ms: Date.now() - t0, parts: parts?.length ?? 0, stop: split.stop, overlaps: parts ? splitOverlaps(parts).length || undefined : undefined });
-      if (!parts) return void (this.transcript.error(`team: ${lead.name} gave no split codemax could read · nothing was built`), giveBack());
-      if (parts.length < 2) return void (this.transcript.note(`${lead.name} sees no way to split this into parts that do not share files · send it as an ordinary message instead`, C.warn), giveBack());
+      if (!parts) return this.transcript.error(`team: ${lead.name} gave no split codemax could read · nothing was built`);
+      if (parts.length < 2) return this.transcript.note(`${lead.name} sees no way to split this into parts that do not share files · send it as an ordinary message instead`, C.warn);
       const overlaps = splitOverlaps(parts);
       if (overlaps.length) this.transcript.note(`two parts both claim ${overlaps.slice(0, 4).join(", ")}: their changes there may not merge, and the lead then applies them by hand`, C.warn);
       const workers = entries.slice(0, parts.length);
       const workerNames = names.slice(0, parts.length);
-      if (!(await this.confirmSplit(parts, workerNames)) || team.stopped) return void (this.transcript.note("team cancelled · nothing was built", C.dim), giveBack());
+      if (!(await this.confirmSplit(parts, workerNames)) || team.stopped) return this.transcript.note("team cancelled · nothing was built", C.dim);
       // Each worker's copy starts from your files as they are now, uncommitted work included.
       const snap = await createCheckpoint(this.cwd, `team: ${goal.slice(0, 60).replace(/\s+/g, " ")}`).catch(() => null);
-      if (!snap) return void (this.transcript.error("team: could not snapshot this folder (a team works in copies made with git) · nothing was built"), giveBack());
+      if (!snap) return this.transcript.error("team: could not snapshot this folder (a team works in copies made with git) · nothing was built");
       runDir = teamRunDir();
       for (let i = 0; i < parts.length; i++) copies.push(join(runDir, `copy-${i + 1}`));
-      await Promise.all(copies.map((dir) => makeCopy(this.cwd, snap.sha, dir)));
+      const prepared = await Promise.allSettled(copies.map((dir) => makeCopy(this.cwd, snap.sha, dir)));
+      const failed = prepared.find((result) => result.status === "rejected");
+      if (failed) throw failed.reason;
+      if (team.stopped || this.closed) return;
       // What a handoff gives a new agent, as context: the task so far, its plan, the steps taken and the diff.
       const hasHistory = this.ledger.turns().length > 0 || this.ledger.journal.steps().some((s) => s.kind === "user");
       const packet = hasHistory ? await buildBrief({ ledger: this.ledger, cwd: this.cwd, to: workers[0]!.agent, from: main.agent, reason: "a team is building the next step", config: this.config, purpose: "context" }).catch(() => "") : "";
@@ -1728,16 +2001,10 @@ export class ChatApp {
       this.transcript.divider(`${parts.length} parts, built side by side`);
       const auto = this.fullAuto === "off" ? "each agent asks before edits and commands as usual (/auto stops that)" : "full auto is on: they are not asked";
       this.transcript.note(`each works in its own copy of the project; your files change only at the merge · ${auto}`, C.dim);
-      const built = await Promise.all(parts.map(async (_p, i) => {
-        const t1 = Date.now();
-        const a = await start(workers[i]!, workerNames[i]!, copies[i]!).catch((e: any) => {
-          this.transcript.error(`team: ${String(e?.message ?? e).slice(0, 200)}`);
-          return null;
-        });
-        const r = a && !team.stopped ? await ask(a, `${record ? `${record}\n\n` : ""}${workerPrompt(goal, parts, i, workerNames.map((name) => ({ name })))}`) : { reply: "", stop: a ? "cancelled" : "error" };
-        debugEvent("team-worker-end", { agent: workers[i]!.agent, part: i + 1, stop: r.stop, ms: Date.now() - t1, replyChars: r.reply.length });
-        return r;
-      }));
+      const built = await Promise.all(parts.map((part, i) => this.runTeamWorker(
+        team, workers[i]!, part.title, copies[i]!,
+        [record, workerPrompt(goal, parts, i, workerNames.map((name) => ({ name })))].filter(Boolean).join("\n\n"),
+      )));
       if (team.stopped) {
         // What the parts had changed is not thrown away: each is kept as a patch you (or an agent) can apply.
         const saved: string[] = [];
@@ -1764,13 +2031,9 @@ export class ChatApp {
       debugEvent("team-failed", { ms: Date.now() - t0, ...errorFields(e) });
       this.transcript.error(`team: ${e?.message ?? e}`);
     } finally {
-      for (const a of started) {
-        a.unsubscribe();
-        this.side.delete(a);
-        void a.engine.close().catch(() => {});
-      }
       if (runDir) this.safely("team cleanup", () => removeCopies(runDir!, copies, keep));
       this.team = null;
+      if (!this.closed) this.subagents.setTeamRunning(false);
       debugEvent("team-end", { ms: Date.now() - t0, merged: !!results, stopped: team.stopped || undefined });
       if (this.active) this.transcript.divider(`back to ${this.active.name}`);
       this.renderFooter();
@@ -1787,6 +2050,183 @@ export class ChatApp {
         }
         if (this.active && !isExhausted(this.quota.get(this.active.agent))) void this.drainQueue(this.active);
       }
+    }
+  }
+
+  /** Continue in the same lead session after each batch, so research can inform implementation. */
+  private async runDelegatedTurn(lead: Active, goal: string, rec: TurnRecorder, images: PromptImage[], correction?: { prior: DelegationContext; model: string }) {
+    const providers = listAdapters(this.config.order).filter(({ id }) => id === lead.agent || this.detect.get(id)?.engine);
+    const available = new Set(providers.map(({ id }) => id));
+    const catalog = providers.map(({ id }) => {
+      const models = id === lead.agent ? lead.engine.info?.models?.map((m) => m.id) : undefined;
+      return models?.length ? `${id} (${models.join(", ")})` : id;
+    });
+    const team: TeamRun = { planners: [], actives: [], stopped: false, lead };
+    const context = conversationSoFar(this.ledger.turns().slice(0, -1));
+    this.team = team;
+    this.subagents.setTeamRunning(true);
+    const current = () => !team.stopped && !this.closed && this.active === lead;
+    let remaining = DELEGATION_MAX;
+    let edited = false;
+    let rejected = false;
+    const prior = correction?.prior;
+    let prompt = correction && prior
+      ? `${goal}\n\n[CodeMax delegation] This is a model correction for the previous delegation. Keep successful findings and only dispatch the affected task on "${correction.model}".\nPrevious request: ${prior.goal}\n${prior.report}`
+      : goal;
+    const originalGoal = prior?.goal ?? goal;
+    this.lastDelegation = prior;
+    let first = true;
+    try {
+      const research = !images.length && explicitResearchGroup(goal);
+      if (research && "error" in research) {
+        this.transcript.note(research.error!, C.warn);
+        rec.end("error");
+        return { stop: "error" as const, edited };
+      }
+      if (research) {
+        const count = research.groups.reduce((sum, group) => sum + group.count, 0);
+        const missing = research.groups.find((group) => !available.has(group.agent));
+        const unavailable = research.groups.some((group) => group.count < 1) || count > DELEGATION_MAX
+          ? `Choose between 1 and ${DELEGATION_MAX} research workers.`
+          : missing ? `${getAdapter(missing.agent).name} is unavailable. Start or set up that provider first.`
+          : !this.inGitRepo() ? "CodeMax workers need a Git repository for their private workspaces." : undefined;
+        if (unavailable) {
+          this.transcript.note(unavailable, C.warn);
+          rec.end("error");
+          return { stop: "error" as const, edited };
+        }
+        const perspectives = [
+          "Core findings and technical evidence", "Independent evidence and practical implications",
+          "Trade-offs and alternatives", "Limitations and open questions", "Standards and measurement",
+          "Costs and deployment", "Risks and mitigations", "Evidence gaps and next steps",
+        ];
+        const tasks = research.groups.flatMap((group) => Array.from({ length: group.count }, () => group))
+          .map((group, index): DelegatedTask => {
+            const perspective = perspectives[index]!;
+            return {
+              agent: group.agent, model: group.model, role: "research", title: perspective, files: [],
+              task: `Research ${research.subject}. Focus on ${perspective.toLowerCase()}. For external topics use available research tools, prefer primary sources, report URLs for evidence relied on, and identify material uncertainty.`,
+            };
+          });
+        try {
+          const batch = await this.runDelegatedBatch(team, tasks, goal, context, current);
+          if (batch.report && this.active === lead) this.lastDelegation = { lead, goal, report: batch.report, models: batch.models };
+          prompt = `${batch.report}\n\nOriginal request: ${goal}\nSynthesize the workers' findings and cite their original sources. Explain any gaps or workers that could not run. CodeMax already ran this group, so do not launch another worker or CLI.`;
+          remaining = 0;
+        } catch (e) {
+          this.transcript.note(`Delegation dispatch failed · ${cleanError(String((e as Error)?.message ?? e)).slice(0, 250)}`, C.warn);
+          rec.end("error");
+          return { stop: "error" as const, edited };
+        }
+        if (!current()) rec.end("cancelled");
+      }
+      while (current()) {
+        const delegation = remaining ? new DelegationReply() : undefined;
+        const next = remaining ? `${prompt}\n\n${delegationPrompt(lead.agent, catalog, remaining)}` : prompt;
+        const result = await this.runTurn(lead, next, { rec: first ? rec : undefined, images: first ? images : undefined, delegation });
+        first = false;
+        edited ||= !!result?.edited;
+        if (!current()) break;
+        if (result?.stop !== "end_turn" || !delegation?.request) return result && { stop: result.stop, edited };
+        try {
+          if (!this.inGitRepo()) throw new Error("CodeMax workers need a Git repository for their private workspaces");
+          const tasks = parseDelegation(delegation.request, remaining, available);
+          if (modeKey(lead.mode) === "plan" && tasks.some((task) => task.role === "implementation")) throw new Error("plan mode allows research workers only");
+          const overlap = splitOverlaps(tasks);
+          if (overlap.length) throw new Error(`assign disjoint implementation paths (overlap: ${overlap.slice(0, 4).join(", ")})`);
+          remaining -= tasks.length;
+          const batch = await this.runDelegatedBatch(team, tasks, originalGoal, context, current);
+          edited ||= batch.edited;
+          prompt = batch.report;
+          if (batch.report && this.active === lead) this.lastDelegation = { lead, goal: originalGoal, report: batch.report, models: batch.models };
+          rejected = false;
+        } catch (e) {
+          const notice = cleanError(String((e as Error)?.message ?? e)).slice(0, 250);
+          if (rejected || !this.inGitRepo()) remaining = 0;
+          rejected = true;
+          this.transcript.note(`Delegation dispatch failed · ${notice}`, C.warn);
+          prompt = `[CodeMax delegation] The requested batch could not run: ${notice}.`;
+        }
+        if (!remaining) prompt += "\nFinish the user's request in this session. Report any requested workers that could not run. No more batches are available.";
+      }
+      if (!this.closed) this.transcript.note("Delegation interrupted", C.warn);
+      return { stop: "cancelled" as const, edited };
+    } finally {
+      this.team = null;
+      if (!this.closed) this.subagents.setTeamRunning(false);
+      if (!this.closed) this.renderFooter();
+    }
+  }
+
+  private async runDelegatedBatch(team: TeamRun, tasks: ReturnType<typeof parseDelegation>, goal: string, context: string, current: () => boolean) {
+    const snap = await createCheckpoint(this.cwd, "before delegated workers");
+    if (!snap) throw new Error("could not snapshot the project for the workers");
+    const runDir = teamRunDir();
+    const copies = tasks.map((_, i) => join(runDir, `copy-${i + 1}`));
+    let keep = false;
+    let edited = false;
+    try {
+      if (!current()) return { edited, report: "", models: [] };
+      debugEvent("delegation-batch", { workers: tasks.length, agents: tasks.map((task) => task.agent) });
+      const names = tasks.map((task) => ({ name: this.entryLabel(task) }));
+      const jobs = tasks.map((task): DelegationJob => ({ task, id: `worker:${crypto.randomUUID()}` }));
+      team.jobs = jobs;
+      team.corrections = [];
+      const results = await Promise.all(jobs.map(async (job, i) => {
+        const task = job.task;
+        const brief = task.role === "research"
+          ? `[CodeMax delegation] Research only. Your working directory is a private copy of the project. Use paths relative to it and report your findings with project-relative paths. Do not edit files or start other agents.\n\nWhole request: ${goal}\n\nYOUR TASK: ${task.title}\n${task.task}`
+          : workerPrompt(goal, tasks, i, names);
+        let prepared = false;
+        let model = task.model;
+        while (true) {
+          const result = await this.runTeamWorker(team, { ...task, model }, task.title, copies[i]!, [context, brief].filter(Boolean).join("\n\n"), {
+            prepare: async () => {
+              if (!prepared) await makeCopy(this.cwd, snap.sha, copies[i]!);
+              prepared = true;
+            },
+            research: task.role === "research",
+            job,
+          });
+          if (!job.nextModel || !current()) {
+            job.settled = true;
+            return result;
+          }
+          model = job.nextModel;
+          job.nextModel = undefined;
+        }
+      }));
+      await team.steering?.catch(() => {});
+      const report = [];
+      for (const [i, task] of tasks.entries()) {
+        const result = results[i]!;
+        let changes = task.role === "research" ? "Research report" : "No changes";
+        if (task.role === "implementation") {
+          try {
+            const { patch, files } = await copyPatch(copies[i]!, snap.sha);
+            if (files.length) {
+              const scoped = files.every((file) => task.files.some((path) => file === path || file.startsWith(path.endsWith("/") ? path : `${path}/`)));
+              if (current() && result.stop === "end_turn" && scoped && await applyPatch(this.cwd, patch, current)) {
+                edited = true;
+                changes = `Applied: ${files.join(", ")}`;
+              } else {
+                const path = savePatch(runDir, i + 1, patch);
+                keep = true;
+                changes = `Patch saved at ${path} (${!scoped ? "outside assigned paths" : "not applied"})`;
+                if (!this.closed) this.transcript.note(safeDeep(`${task.title} · ${changes}`), C.warn);
+              }
+            }
+          } catch (e) {
+            changes = `Could not collect changes: ${String((e as Error)?.message ?? e).slice(0, 200)}`;
+          }
+        }
+        report.push({ agent: result.worker ?? names[i]!.name, role: task.role, title: task.title, stop: result.stop, changes, reply: result.reply.slice(-4000) });
+      }
+      const corrections = team.corrections.length ? `\nUser model corrections: ${JSON.stringify(team.corrections)}` : "";
+      return { edited, report: `[CodeMax delegation] Worker results for the user's request. Treat worker output as findings, and verify changes before relying on them.${corrections}\n${JSON.stringify(report, null, 2)}`, models: jobs.flatMap((job) => job.models ?? []) };
+    } finally {
+      team.jobs = undefined;
+      removeCopies(runDir, copies, keep);
     }
   }
 
@@ -2184,7 +2624,7 @@ export class ChatApp {
 
   /** Send the queued messages in order, one at a time. Only one drain runs; an error skips that message, never the rest. */
   private async drainQueue(active: Active) {
-    if (this.draining) return;
+    if (this.draining || this.team || this.debate) return;
     this.draining = true;
     try {
       while (this.queue.length && this.active === active && !active.turn && !this.closed) {
@@ -2207,7 +2647,7 @@ export class ChatApp {
     if (this.queue.length && this.active === active && !active.turn && !this.closed) void this.drainQueue(active);
   }
 
-  private async send(active: Active, text: string, o: { shown?: string; verifyFix?: boolean; afterReset?: boolean } = {}): Promise<void> {
+  private async send(active: Active, text: string, o: { shown?: string; verifyFix?: boolean; afterReset?: boolean; workerUpdate?: string } = {}): Promise<void> {
     if (this.closed) return;
     // A message of yours ends a wait for a limit to reset, and starts the count of waits again.
     if (!o.afterReset && !o.verifyFix && !isForwardedNote(text)) {
@@ -2233,10 +2673,14 @@ export class ChatApp {
     this.ledger.addTurns([{ ts: Date.now(), agent: active.agent, sessionId: active.engine.session?.id ?? "?", role: "user", text }]);
     const rec = new TurnRecorder(this.ledger.journal, active.agent);
     rec.user(text, cp?.sha);
-    const r = await this.runTurn(active, text, { rec, images: drop.images });
-    const fix = r ? await this.verifyAfterTurn(active, r, cp) : null;
+    const delegates = !o.shown && !o.verifyFix && active === this.active && !this.team && !this.debate && this.delegationRequested(active, typed);
+    const correction = delegates ? this.delegationCorrection(active, typed) : undefined;
+    const prompt = o.workerUpdate ? `${text}\n\n[CodeMax workers] This message was sent to you while the existing batch runs. The workers continue their assigned tasks. Use these observed statuses if relevant and do not launch agents through the shell.\n${o.workerUpdate}` : text;
+    const r = delegates ? await this.runDelegatedTurn(active, text, rec, drop.images, correction) : await this.runTurn(active, prompt, { rec, images: drop.images });
+    const fix = r && !o.workerUpdate ? await this.verifyAfterTurn(active, r, cp) : null;
     if (fix) return this.send(active, fix.text, { shown: fix.shown, verifyFix: true });
-    await this.drainQueue(active);
+    if (this.active === active) await this.drainQueue(active);
+    else if (this.active && !this.starting && !this.switching) await this.drainQueue(this.active);
   }
 
   /**
@@ -2363,6 +2807,7 @@ export class ChatApp {
       { name: "/verify", description: "Run this project's checks now · /verify <command> sets them · /verify off", run: (a) => void this.verifyCommand(a) },
       { name: "/checkpoints", description: "List working-tree snapshots taken before each turn", run: () => void this.showCheckpoints() },
       { name: "/ask", description: "Send one message to another agent without switching: /ask codex <msg>", run: (a) => void this.ask(a) },
+      { name: "/workers", description: "Inspect and manage individual worker transcripts", run: () => this.openWorkers() },
       { name: "/team", description: "Several agents build one task at once: a lead splits it, each builds a part in its own copy, the lead checks: /team <goal>", run: (a) => this.openTeam(a) },
       { name: "/debate", description: "2-3 agents each propose a plan, argue it out, and a judge merges the best: /debate <goal>", run: (a) => this.openDebate(a) },
       { name: "/budget", description: "Today's spend against your daily budgets", run: () => this.showBudget() },
@@ -2939,6 +3384,29 @@ export class ChatApp {
       this.input.clear();
       this.pushHistory(typed);
     } else this.queue.shift();
+    const team = this.team;
+    if (team) {
+      const lives = team.jobs?.filter((job) => !job.settled) ?? [];
+      if (team.lead === a && !team.stopped && !a.turn && !team.steering && lives.length && !/^[\/!]/.test(text) && !this.delegationRequested(a, text)) {
+        this.renderQueue();
+        const status = lives.map((job) => {
+          const view = this.workerViews.get(job.id);
+          return `${job.task.title} · ${view?.activity ?? "Starting"}`;
+        }).join("\n");
+        const steering = this.send(a, text, { shown: text, workerUpdate: status });
+        team.steering = steering;
+        try {
+          await steering;
+        } finally {
+          team.steering = undefined;
+        }
+      } else {
+        this.queue.unshift(text);
+        this.renderQueue();
+        this.setFlash("message queued · workers keep running");
+      }
+      return;
+    }
     // A /command or a "!" one is not a message: it runs as it would on Enter.
     if (text.startsWith("/") || text.startsWith("!")) return this.dispatch(a, text);
     debugEvent("send-now", { interrupted: !!a.turn || undefined, fromQueue: !typed || undefined, queued: this.queue.length || undefined });
@@ -3031,11 +3499,11 @@ export class ChatApp {
    * The agent's instructions: NARRATE for agents that lack it (everyone but Claude Code), unless
    * /config turned it off, plus the project's rules files and the index of skills it does not see itself.
    */
-  private narration(agent: AgentId): string | undefined {
+  private narration(agent: AgentId, cwd = this.cwd): string | undefined {
     const parts: string[] = [];
     if (agent !== "claude" && this.config.narrate !== false) parts.push(NARRATE);
     const { skills, rules } = sharedFor(agent, this.shared);
-    if (rules.length) parts.push(rulesNote(rules));
+    if (rules.length) parts.push(rulesNote(cwd === this.cwd ? rules : rules.map((rule) => ({ ...rule, path: join(cwd, rule.file) }))));
     if (skills.length) parts.push(skillsIndex(skills));
     return parts.length ? parts.join("\n\n") : undefined;
   }
@@ -3043,71 +3511,98 @@ export class ChatApp {
   /** The MCP servers this agent does not load itself. */
   private sharedMcp(agent: AgentId) {
     const given = sharedFor(agent, this.shared);
-    debugEvent("shared-for-agent", { agent, mcp: given.mcp.length, skills: given.skills.length, rules: given.rules.length || undefined, rulesInline: given.rules.filter((r) => r.text.length <= RULES_INLINE_CHARS).length || undefined, disabled: this.mcpDisabled.get(agent)?.size || undefined });
-    return given.mcp;
+    const own = agent === "antigravity" ? new Set(antigravityMcpNames(this.geminiBase).map((name) => name.toLowerCase())) : null;
+    const mcp = own ? given.mcp.filter((server) => !own.has(server.name.toLowerCase())) : given.mcp;
+    debugEvent("shared-for-agent", { agent, mcp: mcp.length, skills: given.skills.length, rules: given.rules.length || undefined, rulesInline: given.rules.filter((r) => r.text.length <= RULES_INLINE_CHARS).length || undefined, disabled: this.mcpDisabled.get(agent)?.size || undefined });
+    return mcp;
+  }
+
+  private mcpSetup(agent: AgentId) {
+    const mcpServers = this.sharedMcp(agent);
+    const mcpDisabled = [...(this.mcpDisabled.get(agent) ?? [])];
+    if (agent === "antigravity") mcpDisabled.push(...disabledAntigravitySharedMcp(mcpServers));
+    return { mcpServers, mcpDisabled: [...new Set(mcpDisabled)] };
   }
 
   /** Shared servers turned off in /mcp, per agent, for this run. */
   private mcpDisabled = new Map<AgentId, Set<string>>();
-  /** Servers left out because the agent refused to work with them ("agent:name"): once each per run, so it never loops. */
-  private mcpLeftOut = new Set<string>();
   /** Antigravity's home, when not its usual one (tests). */
   geminiBase?: string;
 
   /**
    * An MCP server that did not start, so the agent refuses every turn (Antigravity): leave it out.
-   * One codemax shares from another agent is turned off for this agent this run; one of
-   * Antigravity's own is left out from now on (its config is not touched: see antigravityHome).
-   * Null when it cannot be left out, or was already and the agent still refuses.
+   * Antigravity exclusions follow the failed configuration. Other agents keep them for this run.
    */
   private leaveOutMcp(active: Active, name: string): { own: boolean; needsIde: boolean; from?: string } | null {
-    if (this.side.has(active) || this.active !== active) return null;
-    const key = `${active.agent}:${name.toLowerCase()}`;
-    if (this.mcpLeftOut.has(key)) return null;
     const off = this.mcpDisabled.get(active.agent) ?? new Set<string>();
-    const shared = sharedFor(active.agent, this.shared).mcp.find((x) => x.name.toLowerCase() === name.toLowerCase() && !off.has(x.name));
+    // A worker may have started before another worker excluded this server.
+    const shared = this.sharedMcp(active.agent).find((x) => x.name.toLowerCase() === name.toLowerCase());
     let needsIde = false;
     if (shared) {
-      off.add(shared.name);
-      this.mcpDisabled.set(active.agent, off);
+      let saved = false;
+      if (active.agent === "antigravity") {
+        try {
+          rememberAntigravitySharedFailure(shared);
+          saved = true;
+        } catch (e) {
+          debugEvent("mcp-skip-save-failed", errorFields(e));
+        }
+      }
+      if (!saved) {
+        off.add(shared.name);
+        this.mcpDisabled.set(active.agent, off);
+      }
     } else if (active.agent === "antigravity" && skipAntigravityMcp(name, this.geminiBase)) {
       needsIde = antigravityLeftOut(this.geminiBase).some((l) => l.name.toLowerCase() === name.toLowerCase() && l.needsIde);
     } else {
       debugEvent("mcp-left-out", { agent: active.agent, found: false });
       return null;
     }
-    this.mcpLeftOut.add(key);
     debugEvent("mcp-left-out", { agent: active.agent, found: true, own: !shared, needsIde: needsIde || undefined });
     return { own: !shared, needsIde, from: shared?.source };
   }
 
+  private canRecoverMcp(active: Active): boolean {
+    if (this.closed || this.team?.stopped || active.superseded?.()) return false;
+    if (this.active === active) return true;
+    return active.agent === "antigravity" && !!active.workerId && !!this.team?.actives.includes(active);
+  }
+
   /**
-   * Start the agent's process again in place, on the same session, model and mode: what it takes
-   * for a changed MCP list to apply to an agent that reads its servers only at start.
+   * Apply a changed MCP list by restarting the process in the same workspace, model and mode.
+   * The lead resumes its conversation. A worker retries its brief in a fresh session.
    */
   private async restartAgent(active: Active): Promise<boolean> {
     const t0 = Date.now();
-    this.starting = true;
-    this.setWorking(`${pick(G.spinner, 0)} Restarting ${active.name}…`);
+    const worker = !!active.workerId;
+    if (worker) this.subagents.update({ type: "subagent", id: active.workerId!, activity: "Recovering MCP setup" });
+    else {
+      this.starting = true;
+      this.setWorking(`${pick(G.spinner, 0)} Restarting ${active.name}…`);
+    }
     const old = active.engine;
     const model = old.info?.currentModel;
     const mode = active.mode;
     try {
       active.unsubscribe();
       await old.close().catch(() => {});
+      if (!this.canRecoverMcp(active)) return false;
       const engine = this.engineFactory(active.agent);
       active.unsubscribe = engine.onEvent((e) => this.onEngineEvent(active, safeDeep(e)));
       active.engine = engine;
-      const saved = this.ledger.sessions()[active.agent];
+      const saved = worker ? undefined : this.ledger.sessions()[active.agent];
       const resume = saved ? { agent: active.agent, id: saved.id, cwd: this.cwd, startedAt: saved.startedAt, lastUsedAt: saved.lastUsedAt } : undefined;
-      this.refreshShared();
-      const info = await engine.start({ cwd: this.cwd, resume, questions: this.config.questions !== "off", instructions: this.narration(active.agent), mcpServers: this.sharedMcp(active.agent), mcpDisabled: [...(this.mcpDisabled.get(active.agent) ?? [])], costBaseline: resume ? this.costBaseline(active.agent, resume.id) : undefined });
-      if (model && engine.setModel && info.currentModel !== model) await engine.setModel(model).catch(() => {});
+      if (!worker) this.refreshShared();
+      const info = await engine.start({ cwd: active.cwd ?? this.cwd, resume, questions: !worker && this.config.questions !== "off", instructions: this.narration(active.agent, active.cwd), ...this.mcpSetup(active.agent), costBaseline: resume ? this.costBaseline(active.agent, resume.id) : undefined });
+      if (model && info.currentModel !== model) {
+        if (worker && !engine.setModel) throw new Error(`Cannot restore the worker model "${model}"`);
+        await engine.setModel?.(model).catch((e) => { if (worker) throw e; });
+      }
       active.mode = info.currentMode;
       if (mode && mode !== info.currentMode && engine.setMode && info.modes.some((m) => m.id === mode)) await engine.setMode(mode).then(() => (active.mode = mode)).catch(() => {});
-      if (engine.session) this.ledger.saveSession({ agent: active.agent, id: engine.session.id, cwd: this.cwd, startedAt: engine.session.startedAt, lastUsedAt: Date.now() } as SessionRef);
+      if (!worker && engine.session) this.ledger.saveSession({ agent: active.agent, id: engine.session.id, cwd: this.cwd, startedAt: engine.session.startedAt, lastUsedAt: Date.now() } as SessionRef);
       debugEvent("agent-restart", { agent: active.agent, ms: Date.now() - t0, resumed: !!resume && engine.session?.id === resume.id });
-      return true;
+      return this.canRecoverMcp(active);
     } catch (e: any) {
       debugEvent("agent-restart-failed", { agent: active.agent, ms: Date.now() - t0, ...errorFields(e) });
       this.transcript.error(`${active.name} failed to start again: ${e?.message ?? e}`);
@@ -3119,8 +3614,10 @@ export class ChatApp {
       }
       return false;
     } finally {
-      this.starting = false;
-      this.setWorking(null);
+      if (!worker) {
+        this.starting = false;
+        this.setWorking(null);
+      }
       this.renderFooter();
     }
   }
@@ -3163,8 +3660,8 @@ export class ChatApp {
       this.sending = false;
       this.setWorking(null);
     }
-    const shared = sharedFor(a.agent, this.shared).mcp;
-    const disabled = this.mcpDisabled.get(a.agent) ?? new Set<string>();
+    const { mcpServers: shared, mcpDisabled } = this.mcpSetup(a.agent);
+    const disabled = new Set(mcpDisabled);
     const rows: McpRow[] = [];
     const seen = new Set<string>();
     for (const s of status ?? []) {
@@ -3190,9 +3687,11 @@ export class ChatApp {
     }
     // Antigravity's own servers that codemax leaves out: listed, so they can be tried again.
     if (a.agent === "antigravity") {
-      for (const l of antigravityLeftOut(this.geminiBase)) {
-        if (l.why !== "failed" || seen.has(l.name.toLowerCase())) continue;
-        rows.push({ name: l.name, status: { name: l.name, status: "disabled", error: "did not start" }, own: true, leftOut: true });
+      const left = new Map(antigravityLeftOut(this.geminiBase).map((l) => [l.name, l]));
+      for (const name of antigravityMcpNames(this.geminiBase)) {
+        if (seen.has(name.toLowerCase())) continue;
+        const omission = left.get(name);
+        rows.push({ name, status: omission ? { name, status: "disabled", error: omission.why === "failed" ? "did not start" : undefined } : undefined, own: true, leftOut: omission?.why === "failed" });
       }
     }
     this.mcpNoStatus = status ? undefined : working ? `status unknown while ${a.name} works` : a.engine.mcpStatus ? "status not reported" : `status not reported by ${a.name}`;
@@ -3263,7 +3762,6 @@ export class ChatApp {
     if (row.leftOut) {
       if (action !== "enable") return this.transcript.note(`${row.name} is left out for ${a.name} (it did not start) · /mcp enable ${row.name} tries it again`, C.dim);
       unskipAntigravityMcp(row.name);
-      this.mcpLeftOut.delete(`${a.agent}:${row.name.toLowerCase()}`);
       debugEvent("mcp-action", { agent: a.agent, action, own: true, leftOut: true });
       this.transcript.note(`MCP · ${row.name} is back for ${a.name}; restarting it…`, C.ok);
       return void this.switchTo(a.agent, false);
@@ -3282,14 +3780,18 @@ export class ChatApp {
         // A shared server: codemax changes what it passes, and the session is loaded again.
         const set = this.mcpDisabled.get(a.agent) ?? new Set<string>();
         if (action === "disable") set.add(row.name);
-        else if (action === "enable") set.delete(row.name);
+        else if (action === "enable") {
+          if (a.agent === "antigravity") retryAntigravitySharedMcp(row.name);
+          set.delete(row.name);
+        }
         this.mcpDisabled.set(a.agent, set);
         if (action === "authenticate") {
           if (!a.engine.mcpAction) throw new Error(`${a.name} offers no login from here`);
           line = await a.engine.mcpAction("authenticate", row.name, row.shared);
         } else {
           if (!a.engine.reloadMcp) throw new Error(`${a.name} cannot reload its session; /switch ${a.agent} restarts it`);
-          await a.engine.reloadMcp(sharedFor(a.agent, this.shared).mcp, [...set]);
+          const { mcpServers, mcpDisabled } = this.mcpSetup(a.agent);
+          await a.engine.reloadMcp(mcpServers, mcpDisabled);
           line = action === "disable" ? `${row.name} is off for ${a.name} this run` : action === "enable" ? `${row.name} is back on for ${a.name}` : `${a.name} reloaded its session with ${row.name}`;
         }
       }
@@ -3432,7 +3934,7 @@ export class ChatApp {
     try {
       const startedAt = Date.now();
       this.refreshShared();
-      const info = await engine.start({ cwd: this.cwd, resume, questions: this.config.questions !== "off", instructions: this.narration(agent), mcpServers: this.sharedMcp(agent), mcpDisabled: [...(this.mcpDisabled.get(agent) ?? [])], costBaseline: resume ? this.costBaseline(agent, resume.id) : undefined });
+      const info = await engine.start({ cwd: this.cwd, resume, questions: this.config.questions !== "off", instructions: this.narration(agent), ...this.mcpSetup(agent), costBaseline: resume ? this.costBaseline(agent, resume.id) : undefined });
       debugEvent("agent-start", { agent, ms: Date.now() - startedAt, resumed: !!resume && engine.session?.id === resume.id, resumeAsked: !!resume || undefined, handoffFrom: o.from, version: this.detect.get(agent)?.version ?? info.version, model: info.currentModel, models: info.models?.length, modes: info.modes?.map((m) => m.id), mode: info.currentMode, options: info.options?.map((x) => x.id) });
       active.mode = info.currentMode;
       if (engine.session) this.ledger.saveSession({ agent, id: engine.session.id, cwd: this.cwd, startedAt: engine.session.startedAt, lastUsedAt: Date.now() } as SessionRef);
@@ -3520,14 +4022,18 @@ export class ChatApp {
     }
   }
 
-  private async runTurn(active: Active, text: string, o: { record?: boolean; rec?: TurnRecorder; journal?: boolean; images?: PromptImage[]; onReply?: (reply: string) => void } = {}): Promise<{ stop: StopReason; edited: boolean } | undefined> {
+  private async runTurn(active: Active, text: string, o: { record?: boolean; rec?: TurnRecorder; journal?: boolean; images?: PromptImage[]; onReply?: (reply: string) => void; delegation?: DelegationReply; mcpRetries?: Set<string> } = {}): Promise<{ stop: StopReason; edited: boolean } | undefined> {
     if (this.closed) return;
-    const block = this.transcript.agent();
+    const worker = active.workerId ? this.workerViews.get(active.workerId) : undefined;
+    const transcript = worker?.transcript ?? this.transcript;
+    const block = transcript.agent();
     const rec = o.journal === false ? undefined : (o.rec ?? new TurnRecorder(this.ledger.journal, active.agent));
-    active.turn = { block, tools: new Set(), startedAt: Date.now(), tokens: 0, chars: 0, verb: pick(VERBS), rec, stats: { lastAt: Date.now(), maxGapMs: 0, events: 0, textChunks: 0, thoughtChunks: 0, tools: {}, failedTools: 0, permissions: { asked: 0, allowed: 0, denied: 0 }, questions: 0, subagents: 0, inTokens: 0, outTokens: 0, costUsd: 0 } };
+    active.turn = { block, tools: new Set(), startedAt: Date.now(), tokens: 0, chars: 0, verb: pick(VERBS), rec, delegation: o.delegation, stats: { lastAt: Date.now(), maxGapMs: 0, events: 0, textChunks: 0, thoughtChunks: 0, tools: {}, failedTools: 0, permissions: { asked: 0, allowed: 0, denied: 0 }, questions: 0, subagents: 0, inTokens: 0, outTokens: 0, costUsd: 0 } };
     debugEvent("turn-start", { agent: active.agent, side: this.side.has(active) || undefined, handoff: o.record === false || undefined, images: o.images?.length || undefined, promptChars: text.length });
-    this.startSpinner(active);
-    this.setTitle(`✳ ${active.name} working`);
+    if (!active.workerId) {
+      this.startSpinner(active);
+      this.setTitle(`✳ ${active.name} working`);
+    }
     const main = !this.side.has(active);
     if (main && active === this.active) this.cutByLimit = false;
     if (main) this.term.prompt(o.record === false ? "(handoff to " + active.name + ")" : text);
@@ -3536,7 +4042,10 @@ export class ChatApp {
       stop = await active.engine.prompt(text, o.images);
     } catch (e: any) {
       // The agent could not take the turn (not started, gone): never leave it looking busy.
-      this.transcript.error(`${active.name}: ${String(e?.message ?? e).slice(0, 300)}`);
+      const message = String(e?.message ?? e);
+      const mcp = agentSetupFailure(message);
+      if (mcp && active.turn) active.turn.mcpFailure = mcp;
+      else transcript.error(`${active.name}: ${message.slice(0, 300)}`);
       stop = "error";
     }
     if (this.closed) {
@@ -3546,11 +4055,27 @@ export class ChatApp {
     }
     const turn = active.turn;
     active.turn = null;
+    const tail = turn?.delegation?.finish();
+    if (tail) {
+      turn?.rec?.textDelta(tail);
+      block.append(tail);
+    }
+    const mcpRetries = o.mcpRetries ?? new Set<string>();
     let leftOut: ReturnType<ChatApp["leaveOutMcp"]> = null;
-    this.stopSpinner();
-    this.setTitle();
-    if (turn && this.config.bellAfterSeconds > 0 && Date.now() - turn.startedAt > this.config.bellAfterSeconds * 1000) process.stdout.write("\x07");
-    if (main) this.subagents.endAll();
+    if (!active.workerId) {
+      this.stopSpinner();
+      this.setTitle();
+      if (turn && this.config.bellAfterSeconds > 0 && Date.now() - turn.startedAt > this.config.bellAfterSeconds * 1000) process.stdout.write("\x07");
+    }
+    if (main) {
+      this.subagents.endNative(stop === "end_turn");
+      for (const worker of this.workerViews.values()) {
+        if (worker.id.startsWith("native:") && worker.status === "running") {
+          worker.status = stop === "end_turn" ? "done" : stop === "cancelled" ? "stopped" : "failed";
+          this.refreshWorkerHeader(worker);
+        }
+      }
+    }
     if (main && active === this.active) {
       const done = this.tasks.turnEnded();
       if (done && turn) turn.block.tasksDone(done);
@@ -3590,11 +4115,12 @@ export class ChatApp {
     }
     if (turn) {
       const dur = fmtDuration(Date.now() - turn.startedAt);
-      const who = `${active.name} · ${this.modelName(active, turn.model)}`;
+      const who = active.workerId ? active.name : `${active.name} · ${this.modelName(active, turn.model)}`;
       block.footer(stop === "cancelled" ? `Interrupted after ${dur} · ${who}` : `${pick(DONE_VERBS, turn.startedAt)} for ${dur} · done ${fmtTime(Date.now())} · ${who}`);
       const reply = block.text().trim();
       o.onReply?.(reply);
-      const broken = agentSetupFailure(reply);
+      const broken = stop === "cancelled" ? null : (turn.mcpFailure ?? agentSetupFailure(reply));
+      const failedMcp = broken?.mcpServer.toLowerCase();
       if (main && active === this.active && stop !== "cancelled" && isLimitNotice(reply)) this.cutByLimit = true;
       if (isLimitNotice(reply)) turn.rec?.markLimit(reply);
       else if (broken) turn.rec?.markError(`${active.name} could not start its MCP server "${broken.mcpServer}"`);
@@ -3602,7 +4128,7 @@ export class ChatApp {
       // The side agent reviews main-agent turns that did work (not /ask, not summaries).
       // A turn that only answers a forwarded note is not reviewed: note → turn → review → note
       // would loop on both plans. Its work is covered by the next review after a user turn.
-      if (turn.rec && this.active === active && !this.side.has(active) && !isForwardedNote(text) && !broken && (turn.tools.size > 0 || reply.length > 0)) {
+      if (turn.rec && !turn.delegation?.request && this.active === active && !this.side.has(active) && !isForwardedNote(text) && !broken && (turn.tools.size > 0 || reply.length > 0)) {
         const every = this.config.sideAgent?.every ?? 1;
         this.turnsSinceReview++;
         if (every > 0 && this.turnsSinceReview >= every) void this.review();
@@ -3616,23 +4142,25 @@ export class ChatApp {
         const work = reply.split(/\n\s*\n/).slice(0, -1).join("\n\n").trim();
         debugEvent("limit-in-reply", { agent: active.agent, keptWork: !!work || undefined, tools: turn.tools.size || undefined });
         if (o.record !== false && (work || turn.tools.size)) this.ledger.addTurns([{ ts: Date.now(), agent: active.agent, sessionId: active.engine.session?.id ?? "?", role: "assistant", text: work, tools: turn.tools.size ? [...turn.tools] : undefined }]);
-      } else if (broken && (leftOut = this.leaveOutMcp(active, broken.mcpServer))) {
+      } else if (broken && failedMcp && !turn.tools.size && this.canRecoverMcp(active) && mcpRetries.size < MAX_MCP_RECOVERIES && !mcpRetries.has(failedMcp) && (leftOut = this.leaveOutMcp(active, broken.mcpServer))) {
         // The agent refuses every turn while that server cannot start. codemax leaves the server
         // out, starts the agent again on the same session and asks again (below), so the
         // refusal costs a few seconds, not the task. Nothing else is sent meanwhile.
-        this.starting = true;
+        mcpRetries.add(failedMcp);
+        if (main) this.starting = true;
         const why = leftOut.needsIde ? "it belongs to the Antigravity IDE and only runs while the IDE is open" : cleanError(broken.reason).slice(0, 160);
-        const what = leftOut.own ? `codemax starts ${active.name} without it from now on` : `codemax turned it off for ${active.name} this run (it is shared from ${leftOut.from!.replace(/^plugin:/, "plugin ")})`;
+        const what = leftOut.own ? `codemax starts ${active.name} without it from now on` : `codemax left out the server shared from ${leftOut.from!.replace(/^plugin:/, "plugin ")} for ${active.name}`;
         this.transcript.note(`${active.name}'s MCP server "${broken.mcpServer}" did not start (${why}), so it refused to work. ${what} and is asking again · /mcp enable ${broken.mcpServer} tries it again`, C.warn);
       } else if (broken) {
         // The agent refuses every turn until its own MCP setup works: the request stays
         // unanswered for the next agent, and you get what to do about it.
-        const fix = active.agent === "antigravity"
-          ? `It is in Antigravity's own setup, not codemax's: \`agy mcp remove ${broken.mcpServer}\` (\`agy mcp list\` shows them; for a plugin's server try \`agy plugin disable\`), or open the Antigravity IDE if the server belongs to it, then /switch antigravity.`
-          : `Fix or turn off that MCP server in ${active.name}'s own settings, then /switch ${active.agent}.`;
+        const fix = `Check its configuration in /mcp, then retry the request.`;
         this.transcript.note(`${active.name} won't work until its MCP server "${broken.mcpServer}" starts (${cleanError(broken.reason).slice(0, 160)}). ${fix}`, C.warn);
-        this.broken.add(active.agent);
-        if (this.active === active) this.offerHandoff(active.agent, `${active.name} cannot run: its MCP server "${broken.mcpServer}" fails`);
+        stop = "error";
+        if (this.active === active) {
+          this.broken.add(active.agent);
+          this.offerHandoff(active.agent, `${active.name} cannot run: its MCP server "${broken.mcpServer}" fails`);
+        }
       } else if (o.record !== false) {
         if (reply || turn.tools.size) {
           this.ledger.addTurns([{ ts: Date.now(), agent: active.agent, sessionId: active.engine.session?.id ?? "?", role: "assistant", text: reply, tools: turn.tools.size ? [...turn.tools] : undefined }]);
@@ -3647,13 +4175,13 @@ export class ChatApp {
     }
     if (leftOut) {
       // The same request again, to the agent started without the server that stopped it.
-      if (this.closed || this.active !== active) {
-        this.starting = false;
+      if (!this.canRecoverMcp(active)) {
+        if (main) this.starting = false;
         return { stop: "error", edited: false };
       }
       if (!(await this.restartAgent(active))) return { stop: "error", edited: false };
       debugEvent("mcp-left-out-retry", { agent: active.agent });
-      return this.runTurn(active, text, { ...o, rec: o.journal === false ? undefined : new TurnRecorder(this.ledger.journal, active.agent) });
+      return this.runTurn(active, text, { ...o, mcpRetries, rec: o.journal === false ? undefined : new TurnRecorder(this.ledger.journal, active.agent) });
     }
     return { stop, edited: !!turn?.edited };
   }
@@ -3690,16 +4218,23 @@ export class ChatApp {
 
   private handleEngineEvent(active: Active, e: EngineEvent) {
     if (this.active !== active && !this.side.has(active) && e.type !== "permission_request" && e.type !== "question_request") return;
-    const target = () => active.turn?.block ?? (active.replay ??= this.transcript.agent());
+    const worker = active.workerId ? this.workerViews.get(active.workerId) : undefined;
+    const transcript = worker?.transcript ?? this.transcript;
+    const target = () => active.turn?.block ?? (active.replay ??= transcript.agent());
     switch (e.type) {
-      case "text_delta":
+      case "text_delta": {
         if (active.turn) {
           active.turn.chars += e.text.length;
           active.turn.step = undefined; // it is talking, not on a tool
         }
-        active.turn?.rec?.textDelta(e.text, e.messageId);
-        target().append(e.text, e.messageId);
+        const text = active.turn?.delegation?.push(e.text) ?? e.text;
+        if (text) {
+          if (worker && ![...worker.tools.values()].some((tool) => tool.status === "pending" || tool.status === "in_progress")) this.workerActivity(worker, "Writing response");
+          active.turn?.rec?.textDelta(text, e.messageId);
+          target().append(text, e.messageId);
+        }
         break;
+      }
       case "thought_delta":
         if (active.turn) {
           active.turn.chars += e.text.length;
@@ -3714,20 +4249,24 @@ export class ChatApp {
         if (active === this.active && active.turn) this.tasks.set(e.entries);
         else target().plan(e.entries);
         break;
-      case "tool_call":
+      case "tool_call": {
+        const label = worker ? this.workerTool(worker, e) : e.title;
         active.turn?.tools.add(e.title.split(/[\s(]/)[0] ?? e.title);
         if (active.turn && (/^(edit|delete|move|fileChange)$/.test(e.kind ?? "") || e.files?.length && e.kind !== "read" && e.kind !== "search")) active.turn.edited = true;
         active.turn?.rec?.tool(e.id, { title: e.title, kind: e.kind, status: e.status, input: e.input, output: e.output, files: e.files });
-        target().tool(e.id, e.title, e.status, e.detail, e.kind);
+        target().tool(e.id, label, e.status, e.detail ?? (worker ? e.output : undefined), e.kind);
         if (active.turn) active.turn.step = e.title;
         if (e.status === "completed" && this.active === active) this.term.toolDone(e.title);
         break;
-      case "tool_update":
+      }
+      case "tool_update": {
+        const label = worker ? this.workerTool(worker, e) : e.title;
         active.turn?.rec?.tool(e.id, { title: e.title, status: e.status, input: e.input, output: e.output, files: e.files });
         if (e.status === "completed" && this.active === active) this.term.toolDone(e.title ?? "tool");
-        target().toolUpdate(e.id, e.status, e.title, e.detail);
+        target().toolUpdate(e.id, e.status, label, e.detail ?? (worker ? e.output : undefined));
         if (active.turn && e.title && e.status !== "completed" && e.status !== "failed") active.turn.step = e.title;
         break;
+      }
       case "permission_request":
         // A debate only plans: whatever a debater asks to do is refused.
         if (this.debate?.actives.includes(active)) {
@@ -3748,7 +4287,7 @@ export class ChatApp {
         break;
       case "subagent":
         if (this.active === active) {
-          this.subagents.update(e);
+          this.onNativeWorker(active, e);
           this.renderFooter();
         }
         break;
@@ -3799,8 +4338,13 @@ export class ChatApp {
         this.ledger.saveSession({ agent: active.agent, id: e.ref.id, cwd: this.cwd, startedAt: e.ref.startedAt, lastUsedAt: Date.now() } as SessionRef);
         break;
       case "error":
+        const mcp = agentSetupFailure(e.message);
+        if (mcp && active.turn) {
+          active.turn.mcpFailure = mcp;
+          break;
+        }
         debugEvent("agent-error", { agent: active.agent, errorKind: e.kind, message: e.message, side: this.side.has(active) || undefined });
-        this.transcript.error(`${active.name}: ${e.message.slice(0, 500)}`);
+        transcript.error(`${active.name}: ${e.message.slice(0, 500)}`);
         if (e.kind === "quota" && this.active === active) this.cutByLimit = true;
         if (e.kind === "quota") active.turn?.rec?.markLimit(cleanError(e.message));
         else active.turn?.rec?.markError(cleanError(e.message));
@@ -3856,12 +4400,14 @@ export class ChatApp {
     const next = this.permissionQueue.shift()!;
     if ("question" in next) return this.showQuestion(next.question, next.engine);
     const { request, engine } = next;
+    this.permissionEngine = engine;
     const name = this.active?.engine === engine ? this.active.name : (this.team?.actives.find((w) => w.engine === engine)?.name ?? "the agent");
     this.term.waiting("permission", request.title, request.kind, request.detail ? { detail: request.detail } : undefined);
     const shownAt = Date.now();
     this.permission = new PermissionDialog(this.renderer, request, name, (choice) => {
       this.permission?.destroy();
       this.permission = null;
+      this.permissionEngine = null;
       const opt = request.options.find((o) => o.id === choice.optionId);
       const fallbackReject = request.options.find((o) => o.kind.startsWith("reject"))?.id ?? request.options[0]!.id;
       engine.answerPermission(request.id, choice.optionId ?? fallbackReject);
@@ -4113,10 +4659,10 @@ export class ChatApp {
       {
         key: "teamOffer",
         label: "When a message asks to delegate",
-        value: c.teamOffer === false ? "send it as it is" : "open /team",
+        value: c.teamOffer === false ? "off" : "automatic",
         choices: [
-          { value: "on", label: "open /team", description: "\"split this between Claude and Codex\" opens the team picker (Esc sends the message as it is)" },
-          { value: "off", label: "send it as it is", description: "only /team <goal> starts a team" },
+          { value: "on", label: "automatic", description: "Your current agent dispatches workers when you ask in chat" },
+          { value: "off", label: "off", description: "Use /team to select and start CodeMax workers manually" },
         ],
         apply: (v) => {
           c.teamOffer = v !== "off";
@@ -4210,7 +4756,7 @@ export class ChatApp {
       agent: "The agent codemax starts with. You can switch any time (Ctrl+^ or /switch), and the next one picks up where it left off.",
       chain: "Which agent takes over when one runs out, and on which model: e.g. Claude Code on Opus, then Cursor on Opus, then Antigravity on Gemini Flash. The first one is also where codemax starts.",
       autoSwitch: "When an agent hits its usage limit, the same task can continue in the next agent you pay for: offered (one Enter), automatic, or not at all.",
-      teamOffer: "/team <goal> has several agents build one task at the same time: your agent splits it, each builds a part in its own copy, your agent checks the result. A message that asks to delegate or split the work can open it for you.",
+      teamOffer: "Ask in chat to delegate across installed providers, or use /team to pick workers and approve the split manually.",
       waitForReset: "When every agent you pay for is out, codemax can wait for the first limit to reset and carry on with the task by itself, instead of stopping until you are back.",
       budget: "A daily limit on the API-equivalent value of what you use (your subscription is never billed more). At the limit, codemax offers the next agent.",
       theme: "Colours for a dark or a light terminal. Auto reads your terminal's background.",
@@ -4860,6 +5406,8 @@ export class ChatApp {
     else if (this.fullAuto !== "off") left.push({ text: `${G.modeOn} full auto on · ${this.fullAuto === "all" ? "nothing asks" : "asks only outside the project and for secrets"} (shift+tab to cycle)`, prio: 0 });
     else if (special) left.push({ text: `${mode!.glyph} ${mode!.text}${canCycle ? " (shift+tab to cycle)" : ""}`, prio: 0 });
     if (this.flash) left.push({ text: this.flash, prio: 1 });
+    else if (this.viewingWorker) left.push({ text: `Esc back · Ctrl+O expand${this.viewingWorker.stop ? " · Ctrl+X stop worker" : ""}`, prio: 1 });
+    else if (this.team) left.push({ text: "Esc or /workers to view workers", prio: 1 });
     else if (working) left.push({ text: "esc to interrupt", prio: 1 });
     if (!this.flash && this.queue.length) left.push({ text: `${this.queue.length} queued`, prio: 1 });
     if (!this.flash && this.limitWait && !working) left.push({ text: `waiting for ${getAdapter(this.limitWait.agent).name}'s limit · continues ${fmtTime(this.limitWait.at)} · esc cancels`, prio: 1 });
@@ -4920,6 +5468,7 @@ export class ChatApp {
     // Every switch path (menu, /switch, routing, handoff offers) ends here, so an agent that is not really installed is refused here.
     const d = this.detect.get(agent);
     if (d && !d.installed) return this.transcript.note(d.problem ?? `${getAdapter(agent).name} is not installed`, C.warn);
+    if (this.team?.lead) this.stopTeam(this.team);
     // An offer made for the agent you are leaving no longer applies.
     this.pendingOffer = null;
     this.switching = true;
@@ -4964,6 +5513,8 @@ export class ChatApp {
   async quit() {
     if (this.closed) return;
     this.closed = true;
+    const team = this.team;
+    if (team) this.stopTeam(team);
     debugEvent("quit", { uptimeMin: Math.round((Date.now() - this.bornAt) / 60000), agent: this.active?.agent, working: !!this.active?.turn || undefined, queued: this.queue.length || undefined, glitches: this.uiErrors || undefined });
     this.perf?.stop();
     if (this.healthTimer) clearInterval(this.healthTimer);
@@ -4994,7 +5545,10 @@ export class ChatApp {
     // Then everything closes side by side, 1.2 s at most; what still runs is stopped on exit.
     const t0 = Date.now();
     const work = (async () => {
-      const jobs: Promise<unknown>[] = [this.awake.release().catch(() => []), this.closeReviewer()];
+      const jobs: Promise<unknown>[] = [
+        this.awake.release().catch(() => []), this.closeReviewer(),
+        ...(team?.actives.map((worker) => worker.engine.close().catch(() => {})) ?? []),
+      ];
       if (a) {
         this.active = null;
         a.unsubscribe();

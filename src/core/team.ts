@@ -126,7 +126,7 @@ export function workerPrompt(goal: string, parts: TeamPart[], mine: number, work
     "- If your part needs a change in a file you do not own, do not make it. Finish your part and list what is needed under a line that says NEEDS:.",
     "- This copy has no installed dependencies or build output. Do not install, build or run the test suite here; they run once after the merge.",
     "- Do not commit, push, or change git settings.",
-    "- Do not ask questions: decide and build. End with a short summary of what you changed.",
+    "- Own this part yourself. Do not ask questions or start other agents. End with a short summary of what you changed.",
   ].join("\n");
 }
 
@@ -203,17 +203,21 @@ export async function makeCopy(repo: string, sha: string, dir: string): Promise<
 
 /** Everything the worker changed in its copy since the snapshot: the patch and the files it touches. */
 export async function copyPatch(dir: string, sha: string): Promise<{ patch: string; files: string[] }> {
-  await git(dir, ["add", "-A"]);
-  const names = await git(dir, ["diff", "--cached", "--name-only", sha]);
-  const files = names.out.split("\n").filter(Boolean);
+  const staged = await git(dir, ["add", "-A"]);
+  if (staged.code !== 0) throw new Error(staged.err);
+  const names = await git(dir, ["diff", "--cached", "--no-renames", "--name-only", "-z", sha]);
+  if (names.code !== 0) throw new Error(names.err);
+  const files = names.out.split("\0").filter(Boolean);
   if (!files.length) return { patch: "", files };
   const d = await git(dir, ["diff", "--cached", "--binary", "--no-color", sha]);
+  if (d.code !== 0) throw new Error(d.err);
   return { patch: d.out, files };
 }
 
 /** Apply a patch to the working files of `repo` only (never its index). False when it does not apply as a whole; nothing is changed then. */
-export async function applyPatch(repo: string, patch: string): Promise<boolean> {
+export async function applyPatch(repo: string, patch: string, stillRunning?: () => boolean): Promise<boolean> {
   if ((await git(repo, ["apply", "--check", "--whitespace=nowarn", "-"], patch)).code !== 0) return false;
+  if (stillRunning && !stillRunning()) return false;
   return (await git(repo, ["apply", "--whitespace=nowarn", "-"], patch)).code === 0;
 }
 
@@ -246,6 +250,10 @@ const AGENT_WORDS: Record<string, RegExp> = {
 const WHO = "(?:(?:(?:the|my|your|both|all|other|another|two|three|four|several|multiple|a|second)\\s+)*(?:agents?|models?|team)|claude(?:\\s+code)?|codex|chatgpt|gpt|open ?code|cursor|grok|antigravity|gemini|agy|copilot)(?![\\w/-]|\\.\\w)";
 const WHOS = `${WHO}(?:\\s*(?:,|and|&|\\+|,\\s*and)\\s*${WHO})*`;
 const ASKS: RegExp[] = [
+  // "spin off 3 Haiku agents", "launch two Codex workers", "spawn a research agent"
+  /\b(?:spin\s+(?:up|off)|spawn|launch|start|run|assign)\s+(?:[\w.-]+\s+){0,6}(?:subagents?|agents?|agentes|workers?)(?=[.!?,;:]|$|\s+(?:to|for|in|on|with|and|using|so|\d+)\b)/i,
+  /\b(?:use|have)\s+(?:(?:\d+|one|two|three|four|five|six|seven|eight|several)\s+)?(?:haiku|sonnet|opus|codex|antigravity|copilot|research|implementation)\s+(?:(?:sub)?agents?\s+|workers?\s+)?(?:to|for|research|review|implement|build)\b/i,
+  /\b(?:ask|have|let|use|send)\s+(?:claude(?:\s+code)?|codex|chatgpt|open ?code|cursor|grok|antigravity|gemini|copilot|opus|sonnet|haiku)\s+(?:to\s+)?(?:research|investigate|explore|implement|build|review|handle|write)\b/i,
   // "split this between Claude and Codex", "divide the work among the agents"
   new RegExp(`\\b(?:split|divide|distribute|share|parcel|farm|hand)\\b[^.?!\\n]{0,60}\\b(?:between|among|amongst|across)\\s+${WHO}`, "i"),
   // "delegate the tests to Codex", "delegate this to another agent"
@@ -263,13 +271,15 @@ const ASKS: RegExp[] = [
  * and Codex", "delegate the tests to another agent", "have the agents build it in parallel")?
  * Wording only, so it errs on the quiet side: the agents (or a team) must be who the work goes
  * to, not what the work is about ("split the claude and codex tests into two files" is an
- * ordinary request). codemax then opens the team picker, which you can leave with Esc to send
- * the message as it is. Returns the agents the message names.
+ * ordinary request). This gates the lead's ability to dispatch workers during that request.
  */
 export function teamIntent(text: string): { named: string[] } | null {
   const t = text.trim();
-  if (!t || t.length > 2000 || /^[\/!\[]/.test(t) || /^(why|how|what|when|where|who|which|explain)\b/i.test(t)) return null;
-  if (!ASKS.some((re) => re.test(t))) return null;
+  if (!t || /^[\/!\[]/.test(t) || /^(why|how|what|when|where|who|which|explain)\b/i.test(t)) return null;
+  if (!ASKS.some((re) => {
+    const match = re.exec(t);
+    return match && !/\b(?:no|not|never|without|avoid|don't|don’t)\s+(?:\w+\s+){0,2}$/i.test(t.slice(0, match.index));
+  })) return null;
   return { named: Object.entries(AGENT_WORDS).filter(([, re]) => re.test(t)).map(([id]) => id) };
 }
 

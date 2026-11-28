@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, realpathSync, rmSync, readdirSync, lstatSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createTestRenderer } from "@opentui/core/testing";
 import { AgentSideConnection, ndJsonStream, type Agent } from "@agentclientprotocol/sdk";
 
@@ -804,8 +804,8 @@ test("Antigravity refusing every turn over an MCP server of its own that cannot 
     expect(f).not.toContain("won't work until");
     // The same request went again, to an agent started in codemax's linked home.
     expect(h.prompts.filter((p) => p.includes("build the parser")).length).toBe(2);
-    // The first start ran in Antigravity's own home; the second in codemax's linked one.
-    expect(starts).toEqual([null, ["good"]]);
+    // The disabled server is excluded at first start and the failed server is excluded on retry.
+    expect(starts).toEqual([["data-agent-kit", "good"], ["good"]]);
     const home = ag.antigravityHome(g.base)!.home;
     // That home: the user's own files as links, and an MCP config without the servers left out.
     expect(readFileSync(join(home, "GEMINI.md"), "utf8")).toBe("my rules");
@@ -828,7 +828,7 @@ test("Antigravity refusing every turn over an MCP server of its own that cannot 
     f = await h.frame((f) => f.includes("data-agent-kit is back for"), 10000);
     await h.frame((f) => f.includes("resumed"), 10000);
     expect(ag.antigravityLeftOut(g.base).map((l) => l.name)).toEqual(["off"]);
-    expect(ag.antigravityHome(g.base)).toBeNull();
+    expect(ag.antigravityHome(g.base)?.left.map((l) => l.name)).toEqual(["off"]);
   } finally { d.setDebugLog(false); await h.cleanup(); }
 }, 40000);
 
@@ -839,18 +839,105 @@ test("an agent that still refuses after its server was left out is not asked a t
   try {
     await h.send("build the parser");
     const f = await h.frame((f) => f.includes("won't work until its MCP server"), 15000);
-    expect(f).toContain("`agy mcp remove");
+    expect(f).toContain("Check its configuration in /mcp");
     expect(h.prompts.filter((p) => p.includes("build the parser")).length).toBe(2);
     expect(readFileSync(g.file, "utf8")).toBe(g.config);
   } finally { await h.cleanup(); }
 }, 40000);
 
+test("parallel Antigravity workers recover from both shared and native MCP failures in their own workspaces", async () => {
+  const ag = await import("../src/engines/antigravity.ts");
+  const g = geminiHomeWithIdeServer();
+  ag.unskipAntigravityMcp("data-agent-kit");
+  ag.retryAntigravitySharedMcp("figma");
+  const servers: import("../src/core/share.ts").SharedMcpServer[] = ["figma", "healthy", "good"].map((name) => ({
+    name, source: "plugin:test", transport: { type: "http", url: `https://example.test/${name}`, headers: {} },
+  }));
+  const sessions = new Map<string, { shared: string[]; own: string[]; cwd: string }>();
+  const refused = Promise.withResolvers<void>();
+  const workspaces = new Set<string>();
+  let firstAttempts = 0;
+  let report = "";
+  const h = await harness(async (text, ctx) => {
+    if (ctx.agent === "antigravity") {
+      const session = sessions.get(ctx.sessionId)!;
+      workspaces.add(session.cwd);
+      if (session.shared.includes("figma")) {
+        if (++firstAttempts === 2) refused.resolve();
+        await refused.promise;
+        return ctx.say("The MCP server 'figma' failed to initialize: Unauthorized. Fix the MCP server to continue.");
+      }
+      if (session.own.includes("data-agent-kit")) return ctx.say(REFUSAL);
+      expect(session.shared).toEqual(["healthy"]);
+      expect(session.own).toEqual(["good"]);
+      return ctx.say(text.includes("YOUR TASK: Parser") ? "Parser findings" : "Roster findings");
+    }
+    if (text.includes("Worker results for the user's request")) {
+      report = text;
+      return ctx.say("Both workers reported back.");
+    }
+    const workers = ["Parser", "Roster"].map((title) => ({ agent: "antigravity", role: "research", title, task: `Inspect the ${title}` }));
+    return ctx.say(["```codemax-delegate", JSON.stringify({ workers }), "```"].join("\n"));
+  }, {
+    agent: "codex",
+    prep: (app) => {
+      app.geminiBase = g.base;
+      app.refreshShared = () => {
+        app.shared.mcp = servers;
+        return app.shared;
+      };
+      const make = app.engineFactory;
+      app.engineFactory = (agent: string) => {
+        const engine = make(agent);
+        const start = engine.start.bind(engine);
+        engine.start = async (opts: import("../src/engines/types.ts").EngineStartOptions) => {
+          const excluded = new Set(ag.antigravityLeftOut(g.base).map((entry) => entry.name));
+          const info = await start(opts);
+          if (agent === "antigravity") {
+            expect(opts.resume).toBeUndefined();
+            sessions.set(engine.session.id, {
+              shared: opts.mcpServers!.filter((server) => !opts.mcpDisabled?.includes(server.name)).map((server) => server.name),
+              own: Object.keys(JSON.parse(g.config).mcpServers).filter((name) => !excluded.has(name)),
+              cwd: opts.cwd,
+            });
+          }
+          return info;
+        };
+        return engine;
+      };
+    },
+  });
+  (h.app as any).detect.set("antigravity", { installed: true, version: "t", engine: true });
+  try {
+    await h.send("Spawn two Antigravity research workers in parallel");
+    await h.frame((frame) => frame.includes("Both workers reported back."));
+    expect(firstAttempts).toBe(2);
+    expect(sessions.size).toBeGreaterThanOrEqual(5);
+    expect(workspaces.size).toBe(2);
+    expect(workspaces.has(h.repo)).toBe(false);
+    expect(report).toContain("Parser findings");
+    expect(report).toContain("Roster findings");
+    expect(h.ledger.sessions().antigravity).toBeUndefined();
+    expect(readFileSync(g.file, "utf8")).toBe(g.config);
+    expect(ag.disabledAntigravitySharedMcp(servers)).toEqual(["figma"]);
+    expect(ag.disabledAntigravitySharedMcp([{ ...servers[0]!, transport: { type: "http", url: "https://example.test/new-figma", headers: {} } }])).toEqual([]);
+    ag.retryAntigravitySharedMcp("figma");
+    expect(ag.disabledAntigravitySharedMcp(servers)).toEqual([]);
+  } finally {
+    refused.resolve();
+    ag.unskipAntigravityMcp("data-agent-kit");
+    ag.retryAntigravitySharedMcp("figma");
+    await h.cleanup();
+  }
+}, 15000);
+
 test("Antigravity's linked home: rebuilt at each start, follows the real one, and never removes anything from it", async () => {
   const ag = await import("../src/engines/antigravity.ts");
   const g = geminiHomeWithIdeServer();
   ag.unskipAntigravityMcp("data-agent-kit");
-  // No server failed: the agent runs in its own home (one turned off with `agy mcp disable` does not change that).
-  expect(ag.antigravityHome(g.base)).toBeNull();
+  // An explicitly disabled server is excluded on the first start.
+  const disabledOnly = ag.antigravityHome(g.base)!;
+  expect(Object.keys(JSON.parse(readFileSync(join(disabledOnly.home, "config", "mcp_config.json"), "utf8")).mcpServers)).toEqual(["data-agent-kit", "good"]);
   expect(ag.antigravityLeftOut(g.base).map((l) => `${l.name}:${l.why}`)).toEqual(["off:disabled"]);
   // A server that did not start is left out while its setup stays the one that failed.
   expect(ag.skipAntigravityMcp("nope", g.base)).toBe(false);
@@ -1134,36 +1221,417 @@ test("/team: a lead splits the task, agents build the parts at once in their own
   } finally { d.setDebugLog(false); await h.cleanup(); }
 }, 60000);
 
-test("a message that asks to share the work out opens /team with the agents it names; Esc sends it as an ordinary message", async () => {
+test("natural delegation distinguishes worker requests from ordinary repo tasks", async () => {
   const { teamIntent } = await import("../src/core/team.ts");
   // Wording that asks for several agents to share the work.
-  for (const yes of ["split this between claude and codex", "Delegate the tests to Codex", "have the agents build this in parallel", "use a team for this refactor", "let cursor and gemini each take half", "delegate this to another agent", "divide the work among the agents and build the API", "please delegate the docs to the other agents", "build it as a team"]) expect([yes, !!teamIntent(yes)]).toEqual([yes, true]);
+  for (const yes of ["split this between claude and codex", "Delegate the tests to Codex", "have the agents build this in parallel", "use a team for this refactor", "let cursor and gemini each take half", "delegate this to another agent", "divide the work among the agents and build the API", "please delegate the docs to the other agents", "build it as a team", "spin off 3 Haiku agents for research and 2 Sonnet agents for implementation", "spawn two research workers", "ask Antigravity to investigate the parser"]) expect([yes, !!teamIntent(yes)]).toEqual([yes, true]);
   // Ordinary requests that only sound like it, also where agents are what the work is about (as in this project).
-  for (const no of ["run the tests in parallel", "split the function into two", "let's work together on this file", "ask codex what it thinks", "/team build it", "why does the delegate pattern leak here?", "the team page has a bug", "fix the claude adapter", "split the claude and codex engine tests into two files", "run the claude and codex tests in parallel", "why does the delegate in the claude adapter leak", "the delegate object forwards to cursor.ts", "[codemax checks] failed: delegate the tests to codex"]) expect([no, !!teamIntent(no)]).toEqual([no, false]);
+  for (const no of ["run the tests in parallel", "split the function into two", "let's work together on this file", "ask codex what it thinks", "/team build it", "why does the delegate pattern leak here?", "the team page has a bug", "fix the claude adapter", "split the claude and codex engine tests into two files", "run the claude and codex tests in parallel", "why does the delegate in the claude adapter leak", "the delegate object forwards to cursor.ts", "do not spawn agents", "use the list of agents to populate the picker", "[codemax checks] failed: delegate the tests to codex"]) expect([no, !!teamIntent(no)]).toEqual([no, false]);
   expect(teamIntent("split this between claude and codex")!.named).toEqual(["claude", "codex"]);
-  const d = await import("../src/core/debuglog.ts");
-  if (existsSync(d.debugLogPath())) rmSync(d.debugLogPath());
-  d.setDebugLog(true);
-  const h = await harness(async (text, ctx) => ctx.say(`did: ${text.slice(0, 60)}`));
+});
+
+test("chat delegation keeps five cross-provider workers visible and leads a dependent batch in the same session", async () => {
+  const first = Promise.withResolvers<void>();
+  const workers: { agent: string; title: string; cwd: string }[] = [];
+  const leadSessions = new Set<string>();
+  const starts = { list: [
+    { modelId: "claude-opus-4-7", name: "Opus 4.7" }, { modelId: "claude-haiku-4-5", name: "Haiku 4.5" },
+    { modelId: "claude-sonnet-4-6", name: "Sonnet 4.6" }, { modelId: "gpt-6.2", name: "GPT-6.2" },
+  ], set: [] as { agent: string; modelId: string }[] };
+  const research = ["Parser inputs", "Error handling", "Documentation"].map((title) => ({
+    agent: "claude", model: "haiku", role: "research", title, task: `Investigate ${title}`,
+  }));
+  const implement = (agent: string, model: string, title: string, file: string) => ({
+    agent, model, role: "implementation", title, task: `Write ${file}`, files: [file],
+  });
+  const dispatch = async (ctx: Ctx, tasks: unknown[]) => {
+    await ctx.say("Dispatching the batch.\n\`\`");
+    await ctx.say("\`codemax-del");
+    await ctx.say(`egate\n${JSON.stringify({ workers: tasks })}\n\`\`\``);
+  };
+  const h = await harness(async (text, ctx) => {
+    if (text.includes("YOUR TASK:") || text.includes("YOUR PART:")) {
+      const title = text.match(/YOUR (?:TASK|PART): (.+)/)![1]!;
+      workers.push({ agent: ctx.agent!, title, cwd: ctx.cwd! });
+      await first.promise;
+      if (title === "Parser inputs") writeFileSync(join(ctx.cwd!, "read-only.txt"), "discard this");
+      if (title === "Build parser") writeFileSync(join(ctx.cwd!, "parser.ts"), "export const parser = 1;\n");
+      if (title === "Review fixtures") writeFileSync(join(ctx.cwd!, "fixtures.ts"), "export const fixture = 1;\n");
+      if (title === "Integrate results") {
+        expect(existsSync(join(ctx.cwd!, "parser.ts"))).toBe(true);
+        expect(existsSync(join(ctx.cwd!, "fixtures.ts"))).toBe(true);
+        writeFileSync(join(ctx.cwd!, "index.ts"), "export { parser } from './parser.ts';\n");
+      }
+      return ctx.say(`Result for ${title}`);
+    }
+    if (text.includes("You are the lead (claude)")) {
+      leadSessions.add(ctx.sessionId);
+      if (text.includes("Result for Integrate results")) return ctx.say("Verified combined results.");
+      if (text.includes("Worker results for the user's request")) {
+        for (const title of ["Parser inputs", "Error handling", "Documentation", "Build parser", "Review fixtures"]) {
+          expect(text).toContain(`Result for ${title}`);
+        }
+        expect(text).toContain("Applied: parser.ts");
+        expect(text).toContain("Applied: fixtures.ts");
+        return dispatch(ctx, [implement("claude", "sonnet", "Integrate results", "index.ts")]);
+      }
+      if (text.startsWith("Spin off")) return dispatch(ctx, [
+        ...research, implement("claude", "sonnet", "Build parser", "parser.ts"), implement("codex", "gpt-6.2", "Review fixtures", "fixtures.ts"),
+      ]);
+    }
+    return ctx.say(`Got ${text}`);
+  }, { height: 38, models: starts });
   (h.app as any).detect.set("codex", { installed: true, version: "t", engine: true });
   try {
-    await h.send("split this between claude and codex: build the parser");
-    const f = await h.frame((f) => f.includes("Share this out among a team?"));
-    expect(f).toContain("1. Claude Code");
-    expect(f).toContain("2. Codex");
-    expect(h.prompts.length).toBe(0);   // nothing sent yet
-    h.setup.mockInput.pressEscape();
-    await h.frame((f) => f.includes("did: split this between claude and codex"));
-    expect(h.prompts).toEqual(["split this between claude and codex: build the parser"]);
-    const log = readFileSync(d.debugLogPath(), "utf8");
-    expect(log).toContain('"kind":"team-intent"');
-    expect(log).toContain('"kind":"team-intent-declined"');
-    // /config → When a message asks to delegate → send it as it is.
+    await h.send("Spin off 3 Haiku research agents, one Sonnet agent to build the parser, and a Codex agent to implement fixtures. Then use Sonnet to integrate.");
+    const f = await h.frame((frame) => frame.includes("Agents · 5 running") && workers.length === 5 && /Codex · GPT-6\.2 · Elapsed .* · Purpose: Review fixtures/.test(frame));
+    for (const title of ["Parser inputs", "Error handling", "Documentation", "Build parser", "Review fixtures"]) expect(f).toContain(title);
+    expect(f).toMatch(/Claude Code · Haiku 4\.5 · Elapsed .* · Purpose: Parser inputs/);
+    expect(f).toMatch(/Claude Code · Sonnet 4\.6 · Elapsed .* · Purpose: Build parser/);
+    expect(f).not.toContain("codemax-delegate");
+    expect(new Set(workers.map((w) => w.cwd)).size).toBe(5);
+    expect(workers.every((w) => w.cwd !== h.repo)).toBe(true);
+    expect(existsSync(join(h.repo, "parser.ts"))).toBe(false);
+    await h.send("This message should queue");
+    expect(h.prompts).not.toContain("This message should queue");
+    first.resolve();
+    await h.frame((frame) => frame.includes("Got This message should queue"));
+    expect(leadSessions.size).toBe(1);
+    expect(workers.length).toBe(6);
+    expect(h.ledger.turns().some((turn) => turn.text === "Verified combined results.")).toBe(true);
+    expect(h.ledger.turns().every((turn) => !turn.text.includes("codemax-delegate"))).toBe(true);
+    expect(starts.set.filter((m) => m.agent === "claude" && m.modelId === "claude-haiku-4-5")).toHaveLength(3);
+    expect(starts.set.filter((m) => m.agent === "claude" && m.modelId === "claude-sonnet-4-6")).toHaveLength(2);
+    expect(starts.set).toContainEqual({ agent: "codex", modelId: "gpt-6.2" });
+    expect(existsSync(join(h.repo, "read-only.txt"))).toBe(false);
+    expect(existsSync(join(h.repo, "index.ts"))).toBe(true);
+    expect(workers.every((w) => !existsSync(w.cwd))).toBe(true);
     (h.app as any).config.teamOffer = false;
     await h.send("delegate the docs to codex");
-    await h.frame((f) => f.includes("did: delegate the docs to codex"));
-  } finally { d.setDebugLog(false); await h.cleanup(); }
+    await h.frame((frame) => frame.includes("Got delegate the docs to codex"));
+  } finally {
+    first.resolve();
+    await h.cleanup();
+  }
 }, 30000);
+
+test("an explicit Hydrogen research group launches two workers before the lead is prompted", async () => {
+  const models: ModelOpts = { list: [
+    { modelId: "gemini-3.8-flash-high", name: "Gemini 3.8 Flash (High)" },
+    { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
+  ], set: [] };
+  const started = new Set<string>();
+  const release = Promise.withResolvers<void>();
+  let leadCalls = 0;
+  const h = await harness(async (text, ctx) => {
+    if (ctx.agent === "antigravity") {
+      const purpose = text.match(/YOUR TASK: ([^\n]+)/)?.[1];
+      expect(purpose).toBeDefined();
+      expect(text).toContain("wireless charging in evs");
+      started.add(purpose!);
+      await release.promise;
+      return ctx.say(`Evidence for ${purpose}`);
+    }
+    leadCalls++;
+    expect(text).toContain("Evidence for Core findings and technical evidence");
+    expect(text).toContain("Evidence for Independent evidence and practical implications");
+    return ctx.say("Combined research.");
+  }, { agent: "codex", models });
+  (h.app as any).detect.set("antigravity", { installed: true, version: "t", engine: true });
+  try {
+    await h.send("spin off 2 geini 4 hydrogen agentes for reserch on wireless charging in evs");
+    await h.frame((frame) => frame.includes("Agents · 2 running") && frame.includes("Gemini 4 Hydrogen (High)") && started.size === 2);
+    expect(leadCalls).toBe(0);
+    expect(models.set).toEqual(Array.from({ length: 2 }, () => ({ agent: "antigravity", modelId: "gemini-4-hydrogen-high" })));
+    release.resolve();
+    await h.frame((frame) => frame.includes("Combined research."));
+    expect(leadCalls).toBe(1);
+  } finally {
+    release.resolve();
+    await h.cleanup();
+  }
+}, 15000);
+
+test("a mixed research request corrects the Hydrogen typo and tracks all four models", async () => {
+  const models: ModelOpts = { list: [
+    { modelId: "gemini-3.8-flash-high", name: "Gemini 3.8 Flash (High)" },
+    { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
+    { modelId: "gpt-6.2-sol", name: "GPT-6.2 Sol" },
+    { modelId: "gpt-6-sol", name: "GPT-6-Sol" },
+  ], set: [] };
+  const workers = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let starts = 0;
+  let leadCalls = 0;
+  const h = await harness(async (text, ctx) => {
+    if (text.includes("YOUR TASK:")) {
+      starts++;
+      expect(text).toContain("Research ev automation");
+      await workers.promise;
+      return ctx.say(`Findings from ${ctx.agent}`);
+    }
+    leadCalls++;
+    expect(text).toContain("Gemini 4 Hydrogen (High)");
+    expect(text).toContain("Gemini 3.8 Flash (High)");
+    expect(text).toContain("GPT-6-Sol");
+    await finish.promise;
+    return ctx.say("Combined all four reports.");
+  }, { agent: "codex", models });
+  (h.app as any).detect.set("antigravity", { installed: true, version: "t", engine: true });
+  try {
+    await h.send("spin off 1 gemini 4 mystery agent and 1 3.8 flash for research on ev automation");
+    await h.frame((f) => f.includes("Could not identify every requested research model"));
+    expect(leadCalls).toBe(0);
+    await h.send("spin off 2 gemini 4 hydrhgen agent , 1 3.8 flash and 1 6 sol agent for reserch on ev automation");
+    const roster = await h.frame((f) => f.includes("Agents · 4 running") && starts === 4 && ["Gemini 4 Hydrogen (High)", "Gemini 3.8 Flash (High)", "GPT-6-Sol"].every((name) => f.includes(name)));
+    expect(roster).toContain("/workers for live output");
+    expect(roster).toMatch(/Elapsed \d+s · Purpose: Core findings/);
+    expect(leadCalls).toBe(0);
+    expect(models.set.filter((call) => call.modelId === "gemini-4-hydrogen-high")).toHaveLength(2);
+    expect(models.set).toContainEqual({ agent: "antigravity", modelId: "gemini-4-hydrogen-high" });
+    expect(models.set).toContainEqual({ agent: "codex", modelId: "gpt-6-sol" });
+    workers.resolve();
+    await h.frame((f) => f.includes("Agents · 4 finished") && leadCalls === 1);
+    const panel = (h.app as any).subagents;
+    for (const row of panel.rows.values()) row.endedAt -= 5000;
+    panel.render();
+    await h.frame((f) => f.includes("Agents · 4 finished"));
+    finish.resolve();
+    await h.frame((f) => f.includes("Combined all four reports."));
+  } finally {
+    workers.resolve();
+    finish.resolve();
+    await h.cleanup();
+  }
+}, 15000);
+
+test("a live worker model correction replaces Antigravity only and keeps the sibling result", async () => {
+  const releaseFlash = Promise.withResolvers<void>();
+  const releaseCodex = Promise.withResolvers<void>();
+  const modelInfo: ModelOpts = {
+    list: [
+      { modelId: "gemini-3.8-flash-high", name: "Gemini 3.8 Flash (High)" },
+      { modelId: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (XHigh)" },
+      { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
+      { modelId: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)" },
+    ],
+    set: [],
+  };
+  const tasks = [
+    { agent: "codex", role: "research", title: "Trace dispatch", task: "Report how dispatch starts" },
+    { agent: "antigravity", role: "research", title: "Trace roster", task: "Report how the roster updates" },
+  ];
+  const fence = (workers: unknown[]) => ["```codemax-delegate", JSON.stringify({ workers }), "```"].join("\n");
+  const agyCopies: string[] = [];
+  let codexCalls = 0;
+  let cancelled = 0;
+  const h = await harness(async (text, ctx) => {
+    if (text.includes("YOUR TASK: Trace dispatch")) {
+      codexCalls++;
+      await releaseCodex.promise;
+      return ctx.say("Codex dispatch findings");
+    }
+    if (text.includes("YOUR TASK: Trace roster")) {
+      agyCopies.push(ctx.cwd!);
+      if (agyCopies.length === 1) {
+        await releaseFlash.promise;
+        return ctx.say("Flash attempt interrupted");
+      }
+      const file = await ctx.conn.readTextFile({ sessionId: ctx.sessionId, path: "CLAUDE.md" });
+      expect(file.content).toContain("LOCAL WORKER RULES");
+      expect(text).toContain(join(ctx.cwd!, "CLAUDE.md"));
+      return ctx.say("Hydrogen roster findings");
+    }
+    if (text.includes("This is a model correction for the previous delegation")) {
+      expect(text).toContain('on "gemini-4-hydrogen-medium"');
+      expect(text).toContain("Codex dispatch findings");
+      return ctx.say(fence([{ ...tasks[1], model: "gemini-4-hydrogen-medium" }]));
+    }
+    if (text.includes("Spawn two research workers to trace delegation and the roster")) return ctx.say(fence(tasks));
+    if (text.includes("Worker results for the user's request")) {
+      expect(text).toContain("Hydrogen roster findings");
+      expect(text).not.toContain("Flash attempt interrupted");
+      if (codexCalls === 1 && agyCopies.length === 2) expect(text).toContain("Codex dispatch findings");
+      return ctx.say(`Integrated findings from attempt ${agyCopies.length}.`);
+    }
+    return ctx.say(`Ordinary request: ${text}`);
+  }, {
+    agent: "codex", models: modelInfo, height: 40,
+    prep: (app) => {
+      const repo = app.cwd;
+      writeFileSync(join(repo, "CLAUDE.md"), "LOCAL WORKER RULES\n" + "Keep test output brief.\n".repeat(325));
+      const make = app.engineFactory;
+      app.engineFactory = (agent: string) => {
+        const engine = make(agent);
+        const start = engine.start.bind(engine);
+        engine.start = async (opts: any) => {
+          const info = await start(opts);
+          if (agent === "codex") {
+            info.models = [{ id: "gpt-test", name: "GPT Test" }];
+            info.currentModel = "gpt-test";
+          }
+          return info;
+        };
+        const cancel = engine.cancel.bind(engine);
+        engine.cancel = async () => {
+          if (agent === "antigravity") {
+            cancelled++;
+            releaseFlash.resolve();
+          }
+          await cancel();
+        };
+        return engine;
+      };
+    },
+  });
+  (h.app as any).detect.set("antigravity", { installed: true, version: "t", engine: true });
+  try {
+    await h.send("Spawn two research workers to trace delegation and the roster");
+    await h.frame((frame) => /Gemini 3\.8 Flash \(High\) · Elapsed .* · Purpose: Trace roster · Working/.test(frame) && agyCopies.length === 1 && codexCalls === 1);
+    await h.send("use the geini 4 hydrogen agent instead of 3.8 flash");
+    await h.frame((frame) => /Gemini 4 Hydrogen \(High\) · Elapsed .* · Purpose: Trace roster/.test(frame));
+    expect(cancelled).toBe(1);
+    expect(codexCalls).toBe(1);
+    releaseCodex.resolve();
+    await h.frame((frame) => frame.includes("Integrated findings from attempt 2"));
+    expect(agyCopies[0]).toBe(agyCopies[1]);
+    expect(modelInfo.set).toEqual([{ agent: "antigravity", modelId: "gemini-4-hydrogen-high" }]);
+    await h.send("use the new function instead of the old one");
+    await h.frame((frame) => frame.includes("Ordinary request: use the new function"));
+    await h.send("retry with Gemini 4 Hydrogen (Medium)");
+    await h.frame((frame) => frame.includes("Integrated findings from attempt 3"));
+    expect(modelInfo.set.at(-1)).toEqual({ agent: "antigravity", modelId: "gemini-4-hydrogen-medium" });
+    expect(codexCalls).toBe(1);
+  } finally {
+    releaseFlash.resolve();
+    releaseCodex.resolve();
+    await h.cleanup();
+  }
+}, 20000);
+
+test("worker views show isolated live output and Esc and queue priority leave the workers running", async () => {
+  const parser = Promise.withResolvers<void>();
+  const roster = Promise.withResolvers<void>();
+  const finishTool = Promise.withResolvers<void>();
+  let parserCancels = 0;
+  let rosterCancels = 0;
+  let statusPrompt = "";
+  const h = await harness(async (text, ctx) => {
+    if (text.includes("YOUR TASK: Inspect parser")) {
+      await ctx.say("Private parser findings.");
+      await parser.promise;
+      return;
+    }
+    if (text.includes("YOUR TASK: Inspect roster")) {
+      await ctx.say("Private roster findings.");
+      await ctx.conn.sessionUpdate({ sessionId: ctx.sessionId, update: { sessionUpdate: "tool_call", toolCallId: "search", status: "in_progress", title: "Running search_web", rawInput: { query: "charging standards" } } } as any);
+      await finishTool.promise;
+      await ctx.conn.sessionUpdate({ sessionId: ctx.sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "search", status: "completed", content: [{ type: "content", content: { type: "text", text: "Primary source result." } }] } } as any);
+      await roster.promise;
+      return;
+    }
+    if (text.startsWith("Spawn two")) return ctx.say(["```codemax-delegate", JSON.stringify({ workers: [
+      { agent: "claude", role: "research", title: "Inspect parser", task: "Inspect parser" },
+      { agent: "codex", role: "research", title: "Inspect roster", task: "Inspect roster" },
+    ] }), "```"].join("\n"));
+    if (text.startsWith("How is the team doing?")) {
+      statusPrompt = text;
+      return ctx.say("The update reached the lead.");
+    }
+    return ctx.say("Combined worker report.");
+  }, {
+    prep: (app) => {
+      const make = app.engineFactory;
+      app.engineFactory = (agent: string) => {
+        const engine = make(agent);
+        const cancel = engine.cancel.bind(engine);
+        engine.cancel = async () => {
+          if (agent === "codex") { rosterCancels++; finishTool.resolve(); roster.resolve(); }
+          else { parserCancels++; parser.resolve(); }
+          await cancel();
+        };
+        return engine;
+      };
+    },
+  });
+  (h.app as any).detect.set("codex", { installed: true, version: "t", engine: true });
+  try {
+    await h.send("Spawn two research workers to inspect the parser and roster");
+    let frame = await h.frame((f) => f.includes("Agents · 2 running") && f.includes("Web search · charging standards"));
+    expect(frame).not.toContain("Private roster findings");
+    expect(frame).not.toContain("Private parser findings");
+    await h.send("How is the team doing?");
+    h.setup.mockInput.pressEscape();
+    await h.frame((f) => f.includes("Enter to inspect") && f.includes("1 queued"));
+    expect(rosterCancels + parserCancels).toBe(0);
+    await h.setup.mockInput.typeText("Inspect roster");
+    h.setup.mockInput.pressEnter();
+    frame = await h.frame((f) => f.includes("Private roster findings"));
+    expect(frame).not.toContain("Private parser findings");
+    finishTool.resolve();
+    await h.frame((f) => f.includes("Primary source result") && f.includes("1 tool finished"));
+    h.setup.mockInput.pressEscape();
+    await h.frame((f) => !f.includes("Private roster findings") && f.includes("1 queued"));
+    await (h.app as any).sendNow();
+    await h.frame((f) => f.includes("The update reached the lead.") && f.includes("Agents · 2 running"));
+    expect(statusPrompt).toContain("[CodeMax workers]");
+    expect(rosterCancels + parserCancels).toBe(0);
+    await h.send("/workers");
+    await h.frame((f) => f.includes("Enter to inspect"));
+    await h.setup.mockInput.typeText("Inspect roster");
+    h.setup.mockInput.pressEnter();
+    await h.frame((f) => f.includes("Private roster findings"));
+    h.setup.mockInput.pressKey("x", { ctrl: true });
+    await h.frame((f) => f.includes("Agents · 1 running"));
+    expect(rosterCancels).toBe(1);
+    expect(parserCancels).toBe(0);
+    h.setup.mockInput.pressEscape();
+    parser.resolve();
+    await h.frame((f) => f.includes("Combined worker report."));
+  } finally {
+    finishTool.resolve();
+    parser.resolve();
+    roster.resolve();
+    await h.cleanup();
+  }
+}, 20000);
+
+test("explicit team stop preserves a delegated worker's partial patch and skips the lead follow-up", async () => {
+  const release = Promise.withResolvers<void>();
+  let workspace: string | undefined;
+  const h = await harness(async (text, ctx) => {
+    if (text.includes("YOUR PART: Edit parser")) {
+      writeFileSync(join(ctx.cwd!, "parser.txt"), "partial work\n");
+      workspace = ctx.cwd;
+      await release.promise;
+      return ctx.say("Worker reply after interruption");
+    }
+    if (text.startsWith("Spawn one")) {
+      return ctx.say('Moving this to a worker.\n```codemax-delegate\n{"workers":[{"agent":"claude","role":"implementation","title":"Edit parser","task":"Write parser.txt","files":["parser.txt"]}]}\n```');
+    }
+    return ctx.say("Queue resumed");
+  });
+  try {
+    await h.send("Spawn one implementation worker to edit the parser");
+    await h.frame((frame) => !!workspace && frame.includes("Purpose: Edit parser · Working"));
+    await h.send("A normal follow-up");
+    h.setup.mockInput.pressEscape();
+    await h.frame((frame) => frame.includes("Enter to inspect"));
+    await h.setup.mockInput.typeText("Stop entire team");
+    h.setup.mockInput.pressEnter();
+    await h.frame((frame) => frame.includes("stopping the team"));
+    release.resolve();
+    await h.frame((frame) => frame.includes("Delegation interrupted") && frame.includes("Queue resumed"));
+    expect(existsSync(join(h.repo, "parser.txt"))).toBe(false);
+    expect(readFileSync(join(dirname(workspace!), "part-1.patch"), "utf8")).toContain("+partial work");
+    expect(existsSync(workspace!)).toBe(false);
+    expect(h.prompts.some((prompt) => prompt.startsWith("[CodeMax delegation] Worker results"))).toBe(false);
+  } finally {
+    release.resolve();
+    await h.cleanup();
+    if (workspace) rmSync(dirname(workspace), { recursive: true, force: true });
+  }
+}, 15000);
 
 test("team: the split is read from the lead's reply; shared files and paths outside the project are caught", async () => {
   const { parseSplit, splitOverlaps, workerPrompt, teamCost } = await import("../src/core/team.ts");
