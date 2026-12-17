@@ -6,6 +6,10 @@ import { isNewer } from "./update.ts";
  * at most 4 lines, each under 70 characters, user-facing (what you get, not how).
  */
 export const WHATS_NEW: Record<string, string[]> = {
+  "0.1.26": [
+    "Codex inside apps gets only the app's tools, as Claude does",
+    "Embedded Codex: no web search, shell or servers of your own",
+  ],
   "0.1.25": [
     "/team: several agents build one task at once, then it is merged",
     "/auto: no permission prompts for this run, with or without stops",
