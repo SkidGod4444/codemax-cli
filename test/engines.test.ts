@@ -585,6 +585,49 @@ test("shared MCP servers: ACP agents get them on session requests (http/sse only
   await c.close();
 });
 
+test("Codex embedded (isolated): only the app's tools; its own shell, connectors, plugins, MCP servers and web search are off on every thread request (web search kept with `web`)", async () => {
+  // An embedding app (Hope) sees only its own tools' reads; Codex's built-in web search (on by default, "cached")
+  // would bring page text in unseen, so the app's guard after outside text would never fire.
+  for (const [opts, want] of [
+    [{ isolated: true }, "disabled"],
+    [{ isolated: true, web: true }, undefined],
+    [{}, undefined],
+  ] as const) {
+    const { transport, sent } = codexFake((m, reply) => {
+      if (m.method === "thread/start" || m.method === "thread/resume") reply({ jsonrpc: "2.0", id: m.id, result: { thread: { id: "th" } } });
+      // The user's own servers, from any of Codex's config layers, next to the app's.
+      if (m.method === "mcpServerStatus/list") reply({ jsonrpc: "2.0", id: m.id, result: { data: [{ name: "playwright" }, { name: "hope" }, { name: "next-devtools" }] } });
+    });
+    const c = new CodexEngine({ transport });
+    const hope = { name: "hope", source: "host" as any, transport: { type: "http" as const, url: "http://127.0.0.1:9/mcp", headers: { Authorization: "Bearer t" } } };
+    await c.start({ cwd: "/tmp", ...opts, mcpServers: [hope] });
+    const start = sent.find((m: any) => m.method === "thread/start").params;
+    expect(start.config?.web_search).toBe(want);
+    await c.reloadMcp([hope], []); // a later thread/resume keeps it
+    const resume = sent.find((m: any) => m.method === "thread/resume").params;
+    expect(resume.config?.web_search).toBe(want);
+    // Embedded, Codex keeps only the app's tools (as Claude Code does with `tools: ["ToolSearch"]`): its own shell
+    // ran `firecrawl search` and read files unseen, with no approval asked.
+    // and only the app's MCP servers: the user's own (their playwright server opened pages, unseen) are switched off
+    // by name right after the thread starts, and stay off on a later resume.
+    // A new thread can't be resumed before its first turn (Codex: "no rollout found"), so a second thread is started.
+    const reqs = sent.filter((m: any) => m.method === "thread/start" || m.method === "thread/resume");
+    expect(reqs.map((m: any) => m.method)).toEqual(opts.isolated ? ["thread/start", "thread/start", "thread/resume"] : ["thread/start", "thread/resume"]);
+    for (const cfg of reqs.slice(opts.isolated ? 1 : 0).map((m: any) => m.params.config)) {
+      expect(cfg["mcp_servers.playwright.enabled"]).toBe(opts.isolated ? false : undefined);
+      expect(cfg["mcp_servers.next-devtools.enabled"]).toBe(opts.isolated ? false : undefined);
+      expect(cfg["mcp_servers.hope.enabled"]).toBeUndefined();
+      expect(cfg["mcp_servers.hope.url"]).toBe("http://127.0.0.1:9/mcp");
+    }
+    const own = ["features.shell_tool", "features.apps", "features.plugins", "features.view_image", "skills.include_instructions"];
+    for (const k of own) {
+      expect(start.config?.[k]).toBe(opts.isolated ? false : undefined);
+      expect(resume.config?.[k]).toBe(opts.isolated ? false : undefined);
+    }
+    await c.close();
+  }
+});
+
 test("/mcp over the protocols: Claude's answers are captured, never shown; a reload passes the servers still enabled; Codex lists, reloads and logs in", async () => {
   const { clientStream, agentStream } = pipePair();
   const loads: any[] = [];

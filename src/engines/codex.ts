@@ -47,6 +47,9 @@ export class CodexEngine implements Engine {
    * a Codex that rejects the setting gets a session without it.
    */
   private questions = false;
+  /** Embedded (`isolated`): Codex keeps only the app's tools. Without `web` its own web search is off too. */
+  private isolated = false;
+  private noWeb = false;
   /** The latest turn on this thread (a /rewind point), and whether the thread is still empty. */
   private lastTurnId: string | null = null;
   private fresh = false;
@@ -80,6 +83,8 @@ export class CodexEngine implements Engine {
     this.notify("initialized", {});
 
     this.questions = o.questions !== false;
+    this.isolated = !!o.isolated;
+    this.noWeb = !!o.isolated && !o.web;
     this.instructions = o.instructions?.trim() || undefined;
     this.shared = o.mcpServers ?? [];
     this.mcpDisabled = new Set(o.mcpDisabled ?? []);
@@ -94,6 +99,13 @@ export class CodexEngine implements Engine {
     this.fresh = !thread;
     if (!thread) thread = (await this.threadRequest("thread/start", { cwd: o.cwd, approvalPolicy: "on-request" })).thread;
     this.threadId = thread.id;
+    if (this.isolated) {
+      const t = await this.switchOffOwnServers(o.cwd);
+      if (t) {
+        thread = t;
+        this.threadId = t.id;
+      }
+    }
     this.lastTurnId = Array.isArray(thread.turns) && thread.turns.length ? (thread.turns.at(-1)?.id ?? null) : null;
     this.model = thread.model ?? undefined;
     this.session = { agent: "codex", id: thread.id, cwd: o.cwd, startedAt: Date.now(), lastUsedAt: Date.now() };
@@ -168,6 +180,33 @@ export class CodexEngine implements Engine {
 
   private shared: import("../core/share.ts").SharedMcpServer[] = [];
   private mcpDisabled = new Set<string>();
+  /** Embedded: the user's own MCP servers (any Codex config layer), switched off by name. */
+  private ownOff: string[] = [];
+
+  /**
+   * Embedded, Claude Code loads only the app's servers (strictMcpConfig); Codex has no such switch and adds the
+   * user's own from every config layer, which its `exec` scripts then call with no approval asked. So: ask Codex
+   * which servers it loaded and resume the thread with every one that isn't the app's turned off.
+   */
+  private async switchOffOwnServers(cwd: string): Promise<any> {
+    const st = await this.mcpStatus().catch(() => null);
+    if (!st) {
+      this.emit({ type: "log", level: "warn", message: "Codex didn't list its MCP servers in time; its own servers may still be on in this session" });
+      return null;
+    }
+    const app = new Set(this.shared.map((s) => s.name.replace(/[^A-Za-z0-9_-]+/g, "_")));
+    const own = st.map((s) => s.name).filter((n) => !app.has(n));
+    const odd = own.filter((n) => !/^[A-Za-z0-9_-]+$/.test(n));
+    if (odd.length) this.emit({ type: "log", level: "warn", message: `Codex servers that can't be switched off by name: ${odd.join(", ")}` });
+    this.ownOff = own.filter((n) => !odd.includes(n));
+    if (!this.ownOff.length) return null;
+    // A new thread has no rollout to resume until its first turn: a second one is started, the first never used.
+    const r = this.fresh
+      ? await this.threadRequest("thread/start", { cwd, approvalPolicy: "on-request" })
+      : await this.threadRequest("thread/resume", { threadId: this.threadId, cwd, approvalPolicy: "on-request" });
+    debugEvent("codex-own-mcp-off", { servers: this.ownOff.length, fresh: this.fresh || undefined });
+    return r?.thread ?? null;
+  }
 
   /** mcpServerStatus/list, as /mcp shows it. */
   async mcpStatus() {
@@ -213,6 +252,15 @@ export class CodexEngine implements Engine {
   /** Codex's thread config: the question feature, and the shared MCP servers as `mcp_servers.<name>.*` overrides (what `codex -c` takes). */
   private threadConfig(): { config?: Record<string, unknown> } {
     const config: Record<string, unknown> = this.questions ? { "features.default_mode_request_user_input": true, suppress_unstable_features_warning: true } : {};
+    // Codex searches the web on its own by default ("cached"), unseen by an embedding app's guard; the top-level
+    // setting wins over the user's older toggles ([tools] web_search, features.web_search_*).
+    if (this.noWeb) config.web_search = "disabled";
+    // Embedded, only the app's tools, as Claude Code gets `tools: ["ToolSearch"]` (acp.ts): Codex's own shell ran
+    // commands (`firecrawl search`, `cat`) in its sandbox with no approval asked, so the app never saw what it read.
+    if (this.isolated) {
+      for (const f of ["shell_tool", "apps", "plugins", "view_image"]) config[`features.${f}`] = false;
+      config["skills.include_instructions"] = false;
+    }
     for (const s of this.shared) {
       const key = `mcp_servers.${s.name.replace(/[^A-Za-z0-9_-]+/g, "_")}`;
       const t = s.transport;
@@ -233,6 +281,7 @@ export class CodexEngine implements Engine {
       // mutating MCP calls made from its tool scripts, where it cannot ask).
       if (s.trust) config[`${key}.default_tools_approval_mode`] = "auto";
     }
+    for (const n of this.ownOff) config[`mcp_servers.${n}.enabled`] = false;
     if (this.shared.length) debugEvent("shared-mcp-given", { agent: "codex", servers: this.shared.length });
     return Object.keys(config).length ? { config } : {};
   }
